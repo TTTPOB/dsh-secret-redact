@@ -4,12 +4,13 @@ import type {} from '@deepseek-ai/dsh-system-prompt';
 import type {
   PostToolDecision,
   PreToolDecision,
+  ToolExecution,
   ToolExecutionResult,
   ToolExecutionSuccess,
   ToolRunContext,
 } from '@deepseek-ai/dsh-tools';
 import type { Redactor } from '../contracts.ts';
-import { CREDENTIAL_REDACTION_PROMPT_SECTION } from './config.ts';
+import { CREDENTIAL_REDACTION_PROMPT_SECTION, DEFAULT_PRESERVE_HANDLE_TOOLS } from './config.ts';
 import { redactPostExecute, redactPreStepMessages } from './redact-helpers.ts';
 import {
   abortedResult,
@@ -20,6 +21,8 @@ import {
 export interface WireOptions {
   /** Register the credential redaction system prompt section when `systemPrompt` is available (default true). */
   registerPromptSection?: boolean;
+  /** Replace the names of registered tools whose arguments retain handles. */
+  preserveHandleTools?: readonly string[];
 }
 
 /**
@@ -28,6 +31,8 @@ export interface WireOptions {
  */
 export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: WireOptions = {}): void {
   const deferredMessageIds = new Set<string>();
+  const preserveHandleTools = new Set(options.preserveHandleTools ?? DEFAULT_PRESERVE_HANDLE_TOOLS);
+  const restoredByExecution = new WeakMap<ToolExecution, string[]>();
 
   if (options.registerPromptSection !== false) {
     ctx.inject(['systemPrompt'], (promptCtx) => {
@@ -47,7 +52,9 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
     if (decision.kind === 'deny' || decision.kind === 'cancel') {
       return decision;
     }
-    const prep = prepareRestoredExecution(redactor, exec);
+    // run_code is an executor transport, not a registered tool. Validate only its actual dispatches.
+    if (ctx.tools.executable(exec.name, exec.agent, exec.toolSet) === undefined) return decision;
+    const prep = prepareRestoredExecution(redactor, exec, preserveHandleTools.has(exec.name));
     if (prep.kind === 'invalid') {
       return { kind: 'deny', reason: prep.reason };
     }
@@ -59,7 +66,7 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
     // Executor-owned transports such as run_code are not registry tool bodies.
     const tool = ctx.tools.executable(exec.name, exec.agent, exec.toolSet);
     if (tool === undefined) return next();
-    const prep = prepareRestoredExecution(redactor, exec);
+    const prep = prepareRestoredExecution(redactor, exec, preserveHandleTools.has(exec.name));
     if (prep.kind === 'passthrough') return next();
     if (prep.kind === 'invalid') {
       return {
@@ -76,6 +83,7 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
     // exec arriving at tools/execute is the pipeline's ToolRunContext instance;
     // pass it directly so pipeline WeakMaps and outer wrappers stay intact.
     const runExec = exec as unknown as ToolRunContext;
+    restoredByExecution.set(exec, prep.restoredValues);
 
     try {
       const value = await tool.execute(prep.args, runExec);
@@ -95,8 +103,14 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
   // Normal registration (no prepend) so spill-policy (earlier registration)
   // remains outer and stores the redacted output.
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const restoredValues = restoredByExecution.get(exec);
+    restoredByExecution.delete(exec);
     const downstream = await next();
-    return redactPostExecute(redactor, exec, result, downstream, deferredMessageIds);
+    return redactPostExecute(redactor, exec, result, downstream, deferredMessageIds, restoredValues);
+  });
+
+  ctx.inject(['sessions'], (sessionCtx) => {
+    sessionCtx.on('session/disposed', (session) => redactor.releaseSession(session.id));
   });
 
   // The entered messages are new inbox inputs, not the already-persisted history.
@@ -105,7 +119,7 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
       const decision = await next();
       if (decision.kind !== 'enter') return decision;
       const messages = redactPreStepMessages(
-        redactor, decision.messages, deferredMessageIds, agent.session.header.parentSession !== undefined, agent.id,
+        redactor, decision.messages, deferredMessageIds, agent.session.header.parentSession !== undefined, agent.session.id,
       );
       if (messages === decision.messages) return decision;
       return { ...decision, messages };

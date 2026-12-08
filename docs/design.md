@@ -39,7 +39,7 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 - 切候选是关键，比打分更重要：
   - 结构化输出（JSON、YAML、TOML、env、INI）优先解析成键值，对字符串叶子打分；解析失败的残片（破损 JSON、报错回显）按引号、赋值符、空白和外层括号切出值的范围。
   - 引号或已知字段给出边界时，值内部的 `-_.+/=!:,@` 不再切。裸串先取完整的紧凑 token（可含混合标点），不要用 `\w+` 截一段。只在能识别为赋值的位置切第一个 `=`，Base64 尾部的 `=` 和密码中间的 `=` 保留。
-  - 完整 URL、普通文件路径、代码标识符不整体打分。但 URL 的 userinfo 密码、查询参数的值、URL 路径段要单独打分（用户的 WS 路径就是 secret）。
+  - 完整 URL、普通文件路径、代码标识符不整体打分。URL 的 userinfo 密码、查询参数的值和路径段单独检查；访问日志引号内 `"GET /path?key=value HTTP/1.1"` 形式的请求目标也按同样的路径、查询规则检查，不把普通文件路径当作 HTTP 请求。
   - 可分解为普通英文词的标识符（如 `connectionPoolTimeout`）作为负证据。版本化小写名称和斜杠分隔的路由（含模型路由、子代理路径）按 `-`、`.`、`/` 切分；至少有两个易分词的英文词段或常用缩写，允许短版本号，有非词段就继续评分。这也适用于赋值右侧；字段、格式规则和已知值传播不受影响。
   - `data:image/...;base64,` 等明确的媒体载荷整体跳过，不逐片进 vault。
   - 非 ASCII 文本不走这条检测。
@@ -69,15 +69,16 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 
 ①②③ 任一层命中的原始值进入 vault。传播按子串匹配，分两种来源：
 
-- 当前会话：本次检测发现的值（含解码后别名）达到 4 字符即可用于同一工具结果和之后的同会话输出；根会话和子会话各自记录，Host 重启后不保留。
+- 当前会话：本次检测发现的值（含解码后别名）达到 4 字符即可用于同一工具结果和之后的同会话输出。工具本次实际从 handle 还原进参数的值，也会按原文匹配其结果及本会话后续输出，即便值是低熵常见词。根会话和子会话各自记录；会话释放时清除这层状态，已有 handle 仍可还原。
 - 全局 vault：读入时只传播至少 8 字符且通过统计候选判据或完整命中可靠格式的值。跨会话从更长的候选开始，减少短值在无关文本中碰撞；不删除 vault 里的旧条目，恢复 handle 不受影响。
-- 两种来源都排除占位符、既有 handle 或其前缀、短版本号和常见纯字母词（用小写词的 BPE 可分词程度判断）。在敏感字段原位被遮蔽并不意味着一定进入传播集合。不从 SOPS 预加载。
+- 两种来源都排除占位符、既有 handle 或其前缀、短版本号；用小写词的 BPE 可分词程度识别常见纯字母词；只有实际参数还原才能把这些词加入当前会话。在敏感字段原位被遮蔽并不意味着一定进入传播集合。不从 SOPS 预加载。
 
 ## 还原
 
-- 原生和 PTC 内层调用都递归遍历参数里的字符串叶子（包括对象、数组中的字符串）；仅还原已知的完整 handle，不改键名，不猜测截断或变形的 handle。`run_code` 是执行器的传输入口，不是注册工具；程序源码保持原样，内层调用收到解析后的参数再还原。
-- `tools/pre-execute` 在审批和 guard 前拒绝未知的完整 handle。`bash.command` 另要求恢复出的每个值只包含 `A–Z a–z 0–9 . _ ~ + / = -`；`edit.new_string` 只能使用 `edit.old_string` 中已有的 handle，每个 handle 的次数不得增加。拒绝原因不含原值。
-- DSH 在执行流水线入口把参数深冻结；`tools/execute` 只把还原的参数副本交给已注册的工具执行体。传给工具执行体的 `exec` 和审批、guard、工具调用日志仍保留 handle。
+- 原生与 PTC 内层都检查已注册工具的字符串参数，递归进入对象和数组，不改键名。未知的完整 handle 在审批和 guard 前拒绝；不猜测不完整的 handle。执行器的传输入口 `run_code` 不改源码，也不因脚本里的陌生 handle 拒绝整个程序；实际发出的内层工具调用仍需校验。
+- `preserveHandleTools` 配置项列出要保持 handle 原样的工具。默认覆盖压缩 `context_compress`（包括查找边界用的 `range.text` 和替换 `summary`）、委派与转发 `subagent`、`subagent_fork`、`send_message`、`workflow`、`ralph`，以及 `team_task_create`、`team_task_update`、`todo_write`、`create_goal`、`update_goal`、`schedule_create`、`schedule_edit`、`exit_plan_mode`、`ask_user_question`。这些工具会把用户或模型可见文本交给现有或将来的会话；不用依赖接收方再次检测。
+- 其余工具在执行体中用还原副本；审批、guard、执行上下文和调用日志仍保留 handle。`bash.command` 要求每个还原值只包含 `A–Z a–z 0–9 . _ ~ + / = -`；`edit.new_string` 只能使用 `edit.old_string` 中已有的 handle，次数不能增加。拒绝原因不含原值。
+- `tools/post-execute` 把此次实际传给工具执行体的原值作为精确回显证据，覆盖原生及 PTC 内层的成功、失败结果。即使进程刚重启、会话层为空，也能根据本次还原值遮蔽回显。`session/disposed` 清理本会话的内存传播状态，不删除持久 vault。
 
 ## 系统提示词
 
@@ -88,8 +89,8 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 
 Tool output and agent messages pass through a credential redactor before you see them. Values that look like credentials are replaced with handles of the form `[::redaction__<hex id>]`. The same value always gets the same handle, so two identical handles refer to the same value.
 
-- Use a handle wherever you need its value. Complete handles in any tool's string arguments are replaced with the original values right before the tool executes, including tool calls inside run_code. In run_code, pass handles as tool arguments; do not expect handles in the program itself to be replaced. Copy the whole handle; a truncated or altered handle cannot be restored.
-- A tool call is rejected if its arguments contain an unknown handle. A bash command is also rejected if restoring a handle would insert shell-special characters. Tell the user if that blocks the task.
+- Use a handle wherever you need its value. Tools that use credentials for local execution restore complete handles in their string arguments immediately before execution. Tools that save or pass on model-visible text, such as context compression, delegation, messaging, and scheduling, keep handles as written. In run_code, only actual inner tool arguments are checked and restored where applicable; the program source is not rewritten. Copy the whole handle; a truncated or altered handle cannot be restored.
+- A registered tool call is rejected if its arguments contain an unknown complete handle. A bash command is also rejected if restoring a handle would insert shell-special characters. Tell the user if that blocks the task.
 - Do not try to recover a redacted value. Do not decode, encode, split, reverse, hash, or transform it, and do not print it through another tool or format. If a task needs the plaintext, ask the user.
 - Redaction is best-effort and can miss credentials. Do not print whole configuration or credential files; extract only the fields you need (for example with jq), and keep error output from echoing file contents.
 - When you write a placeholder for a credential, use `<UPPER_SNAKE_CASE>` (for example `<API_KEY>`) or a variable reference such as `${API_KEY}`; other placeholder text may be redacted.

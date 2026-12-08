@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +28,24 @@ const EMPTY_RULES: RuleFile = {
 };
 
 describe('Vault & Restore', () => {
+  it('reports only values from complete known handles that were actually substituted', () => {
+    const redactor = createRedactor({ rules: EMPTY_RULES, formats: [], vault: createMemoryVault() });
+    const low = 'mode';
+    const short = 't_' + randomBytes(2).toString('hex');
+    const seed = (secret: string) => {
+      const output = redactor.redact(JSON.stringify({ password: secret })).text;
+      return (JSON.parse(output) as { password: string }).password;
+    };
+    const first = seed(low);
+    const second = seed(short);
+    const unknown = first.replace(/[0-9a-f]{16}(?=\])/, () => randomBytes(8).toString('hex'));
+    const fragment = second.slice(0, -1);
+    const result = redactor.restore(`${second} ${unknown} ${fragment} ${first} ${second}`);
+    assert.deepEqual(result.restoredValues, [short, low]);
+    assert.deepEqual(result.unresolved, [unknown]);
+    assert.equal(result.value, `${short} ${unknown} ${fragment} ${low} ${short}`);
+  });
+
   it('produces deterministic 16-hex HMAC handles and extends on collision without overwriting', () => {
     const key = Buffer.alloc(32, 7);
     const vault = createMemoryVault(key);

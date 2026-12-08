@@ -106,6 +106,8 @@ export interface RedactOptions {
   filePath?: string
   /** Context for nonpersistent learned values. Omit to use this redactor instance's default session. */
   sessionId?: string
+  /** Original values actually restored into this tool call's arguments. */
+  restoredValues?: string[]
 }
 
 export interface RedactResult {
@@ -120,6 +122,8 @@ export interface RestoreResult {
   unresolved: string[]
   /** Restored original values that fail the shell-safe charset. */
   shellUnsafe: string[]
+  /** Original values substituted for complete, known handles, in first-seen order. */
+  restoredValues?: string[]
 }
 
 export interface Vault {
@@ -155,6 +159,8 @@ export interface Redactor {
    */
   redactResult(parts: ResultParts, options?: RedactOptions): { parts: ResultParts; hits: Hit[]; changedScalarType?: true }
   restore(text: string): RestoreResult
+  /** Forget the session-local redaction candidates without removing vault entries. */
+  releaseSession(sessionId: string): void
 }
 
 /** Statistical detector parameters; defaults are starting points to be tuned by the eval. */

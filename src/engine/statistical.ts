@@ -384,8 +384,8 @@ function trimUrlTrailingPunct(text: string, start: number, end: number): number 
 }
 
 /**
- * Scan URLs inside `text` for userinfo passwords, credential query params,
- * and statistical URL path/query candidates.
+ * Inspect URL credentials and path/query candidates, also accepting origin-form
+ * targets inside quoted HTTP access-log request lines.
  */
 export function scanUrls(
   text: string,
@@ -395,6 +395,18 @@ export function scanUrls(
 ): { hits: StatHit[]; urlRanges: Span[] } {
   const hits: StatHit[] = [];
   const urlRanges: Span[] = [];
+  // Access logs quote the request line; do not interpret standalone file paths
+  // or arbitrary text as HTTP request targets.
+  const requestLine = /"[A-Z][A-Z-]{0,31} (\/[^"#\s]*) HTTP\/\d(?:\.\d)?"/gd;
+  for (const match of text.matchAll(requestLine)) {
+    const target = match.indices?.[1];
+    if (!target) continue;
+    const [start, end] = target;
+    if (isCoveredByAnySpan(start, end, skipSpans)) continue;
+    urlRanges.push({ start, end });
+    scanUrlPathAndQuery(text, start, end, compiledRules, statsOpts, hits);
+  }
+
   const re = new RegExp(URL_RE.source, 'g');
   let m: RegExpExecArray | null;
 
@@ -402,7 +414,7 @@ export function scanUrls(
     const urlStart = m.index;
     const urlEnd = trimUrlTrailingPunct(text, urlStart, urlStart + m[0].length);
     if (urlEnd <= urlStart) continue;
-    if (overlapsAnySpan(urlStart, urlEnd, skipSpans)) continue;
+    if (isCoveredByAnySpan(urlStart, urlEnd, skipSpans)) continue;
 
     urlRanges.push({ start: urlStart, end: urlEnd });
 
@@ -458,109 +470,122 @@ export function scanUrls(
       }
     }
 
-    // Determine query and fragment bounds.
-    let qIdx = text.indexOf('?', authEnd);
-    if (qIdx >= urlEnd) qIdx = -1;
-    let fragIdx = text.indexOf('#', authEnd);
-    if (fragIdx >= urlEnd) fragIdx = -1;
+    scanUrlPathAndQuery(text, authEnd, urlEnd, compiledRules, statsOpts, hits, authStart);
+  }
 
-    const pathEnd =
-      qIdx !== -1 ? qIdx : fragIdx !== -1 ? fragIdx : urlEnd;
+  return { hits, urlRanges };
+}
 
-    // 2. Path segments.
-    if (authEnd < pathEnd) {
-      let segStart = authEnd + 1;
-      while (segStart < pathEnd) {
-        let segEnd = text.indexOf('/', segStart);
-        if (segEnd === -1 || segEnd > pathEnd) segEnd = pathEnd;
-        if (segEnd > segStart) {
-          const seg = text.slice(segStart, segEnd);
-          const prefix = text.slice(authStart, segStart);
-          const githubRef = /^github\.com\/[\w.-]+\/[\w.-]+\/(?:blob|tree|commit)\/$/i.test(prefix) &&
-            /^[0-9a-f]{7,40}$/i.test(seg);
-          const dot = seg.indexOf('.');
-          const uuid = dot === -1 ? seg : seg.slice(0, dot);
-          if (UUID_RE.test(uuid)) {
+function scanUrlPathAndQuery(
+  text: string,
+  pathStart: number,
+  end: number,
+  compiledRules: CompiledRules,
+  statsOpts: StatisticalOptions,
+  hits: StatHit[],
+  authStart?: number,
+): void {
+  // Determine query and fragment bounds.
+  let qIdx = text.indexOf('?', pathStart);
+  if (qIdx >= end) qIdx = -1;
+  let fragIdx = text.indexOf('#', pathStart);
+  if (fragIdx >= end) fragIdx = -1;
+  if (fragIdx !== -1 && qIdx > fragIdx) qIdx = -1;
+
+  const pathEnd =
+    qIdx !== -1 ? qIdx : fragIdx !== -1 ? fragIdx : end;
+
+  // 2. Path segments.
+  if (pathStart < pathEnd) {
+    let segStart = pathStart + 1;
+    while (segStart < pathEnd) {
+      let segEnd = text.indexOf('/', segStart);
+      if (segEnd === -1 || segEnd > pathEnd) segEnd = pathEnd;
+      if (segEnd > segStart) {
+        const seg = text.slice(segStart, segEnd);
+        const prefix = authStart === undefined ? '' : text.slice(authStart, segStart);
+        const githubRef = /^github\.com\/[\w.-]+\/[\w.-]+\/(?:blob|tree|commit)\/$/i.test(prefix) &&
+          /^[0-9a-f]{7,40}$/i.test(seg);
+        const dot = seg.indexOf('.');
+        const uuid = dot === -1 ? seg : seg.slice(0, dot);
+        if (UUID_RE.test(uuid)) {
+          hits.push({
+            start: segStart,
+            end: segStart + uuid.length,
+            value: uuid,
+            layer: 'statistical',
+            ruleId: 'statistical:uuid',
+          });
+        } else if (!githubRef && !FILE_EXT_RE.test(seg)) {
+          const evalRes = evaluateStatisticalCandidate(seg, {
+            isAssignmentRhs: false,
+            statsOpts,
+            notSecretFormats: compiledRules.notSecretFormats,
+          });
+          if (evalRes) {
             hits.push({
               start: segStart,
-              end: segStart + uuid.length,
-              value: uuid,
+              end: segEnd,
+              value: seg,
               layer: 'statistical',
-              ruleId: 'statistical:uuid',
+              ruleId: evalRes.ruleId,
             });
-          } else if (!githubRef && !FILE_EXT_RE.test(seg)) {
-            const evalRes = evaluateStatisticalCandidate(seg, {
-              isAssignmentRhs: false,
-              statsOpts,
-              notSecretFormats: compiledRules.notSecretFormats,
-            });
-            if (evalRes) {
-              hits.push({
-                start: segStart,
-                end: segEnd,
-                value: seg,
-                layer: 'statistical',
-                ruleId: evalRes.ruleId,
-              });
-            }
           }
         }
-        segStart = segEnd + 1;
       }
+      segStart = segEnd + 1;
     }
+  }
 
-    // 3. Query params.
-    if (qIdx !== -1) {
-      const qEnd = fragIdx !== -1 && fragIdx > qIdx ? fragIdx : urlEnd;
-      let pStart = qIdx + 1;
-      while (pStart < qEnd) {
-        let pEnd = text.indexOf('&', pStart);
-        if (pEnd === -1 || pEnd > qEnd) pEnd = qEnd;
-        const eqIdx = text.indexOf('=', pStart);
-        if (eqIdx !== -1 && eqIdx < pEnd) {
-          const rawParamKey = text.slice(pStart, eqIdx);
-          const normParamKey = normalizeKey(rawParamKey);
-          const vStart = eqIdx + 1;
-          const vEnd = pEnd;
-          if (vEnd > vStart) {
-            const val = text.slice(vStart, vEnd);
-            if (!HANDLE_EXACT_RE.test(val) && !PLACEHOLDER_RE.test(val)) {
-              if (
-                compiledRules.queryParams.has(normParamKey) &&
-                !compiledRules.notSecretKeys.has(normParamKey)
-              ) {
+  // 3. Query params.
+  if (qIdx !== -1) {
+    const qEnd = fragIdx !== -1 && fragIdx > qIdx ? fragIdx : end;
+    let pStart = qIdx + 1;
+    while (pStart < qEnd) {
+      let pEnd = text.indexOf('&', pStart);
+      if (pEnd === -1 || pEnd > qEnd) pEnd = qEnd;
+      const eqIdx = text.indexOf('=', pStart);
+      if (eqIdx !== -1 && eqIdx < pEnd) {
+        const rawParamKey = text.slice(pStart, eqIdx);
+        const normParamKey = normalizeKey(rawParamKey);
+        const vStart = eqIdx + 1;
+        const vEnd = pEnd;
+        if (vEnd > vStart) {
+          const val = text.slice(vStart, vEnd);
+          if (!HANDLE_EXACT_RE.test(val) && !PLACEHOLDER_RE.test(val)) {
+            if (
+              compiledRules.queryParams.has(normParamKey) &&
+              !compiledRules.notSecretKeys.has(normParamKey)
+            ) {
+              hits.push({
+                start: vStart,
+                end: vEnd,
+                value: val,
+                layer: 'field',
+                ruleId: `generic:query-param:${normParamKey}`,
+              });
+            } else {
+              const evalRes = evaluateStatisticalCandidate(val, {
+                isAssignmentRhs: true,
+                statsOpts,
+                notSecretFormats: compiledRules.notSecretFormats,
+              });
+              if (evalRes) {
                 hits.push({
                   start: vStart,
                   end: vEnd,
                   value: val,
-                  layer: 'field',
-                  ruleId: `generic:query-param:${normParamKey}`,
+                  layer: 'statistical',
+                  ruleId: evalRes.ruleId,
                 });
-              } else {
-                const evalRes = evaluateStatisticalCandidate(val, {
-                  isAssignmentRhs: true,
-                  statsOpts,
-                  notSecretFormats: compiledRules.notSecretFormats,
-                });
-                if (evalRes) {
-                  hits.push({
-                    start: vStart,
-                    end: vEnd,
-                    value: val,
-                    layer: 'statistical',
-                    ruleId: evalRes.ruleId,
-                  });
-                }
               }
             }
           }
         }
-        pStart = pEnd + 1;
       }
+      pStart = pEnd + 1;
     }
   }
-
-  return { hits, urlRanges };
 }
 
 function stripOuterWrapperDelimiters(

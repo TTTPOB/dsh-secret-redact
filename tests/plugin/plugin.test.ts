@@ -232,6 +232,7 @@ test('failed tool result redacts both content and error.message; detector error 
   t.after(() => rigThrow.dispose());
 
   const throwingRedactor: Redactor = {
+    releaseSession() {},
     redact() {
       throw new Error(`internal failure carrying ${errSecret}`);
     },

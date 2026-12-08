@@ -1211,6 +1211,12 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
 
     const sessionId = redactOptions?.sessionId;
     const learned = sessionValues.get(sessionId) ?? new Set<string>();
+    for (const original of redactOptions?.restoredValues ?? []) {
+      if (original.length >= MIN_SESSION_PROPAGATE_LEN && original.trim().length > 0 &&
+        !isReservedPropagationValue(original)) {
+        learned.add(original);
+      }
+    }
     const rememberSession = () => {
       if (learned.size > 0) sessionValues.set(sessionId, learned);
     };
@@ -1339,6 +1345,9 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
   return {
     redact,
     redactResult,
+    releaseSession(sessionId: string) {
+      sessionValues.delete(sessionId);
+    },
     restore(text: string) {
       return restoreText(text, vault);
     },

@@ -751,6 +751,14 @@ for (let i = 0; i < 4; i++) {
   }
 }
 
+const requestUuid = randUuid();
+const requestToken = 't_' + randChars(HEX, 5);
+const originRequest = `192.0.2.1 - - "GET /sub/${requestUuid}?view=list&token=${requestToken} HTTP/1.1" 200 124`;
+uuidContextPositives.push(
+  { context: 'origin-form-request-path', text: originRequest, secret: requestUuid },
+  { context: 'origin-form-request-query', text: originRequest, secret: requestToken },
+);
+
 mkdirSync(OUT_DIR, { recursive: true });
 const outPath = join(OUT_DIR, 'dataset.json');
 writeFileSync(

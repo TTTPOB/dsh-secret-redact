@@ -208,6 +208,38 @@ software:
       - ~/.config/siyuan/cookie.key
       - "*/.config/siyuan/cookie.key"
 
+  - id: sing-box
+    sources:
+      - url: https://github.com/SagerNet/sing-box/blob/v1.14.8/option/vmess.go
+        version: v1.14.8
+      - url: https://github.com/SagerNet/sing-box/blob/v1.14.8/option/vless.go
+        version: v1.14.8
+      - url: https://github.com/SagerNet/sing-box/blob/v1.14.8/option/tuic.go
+        version: v1.14.8
+    paths:
+      - path: inbounds[type=vmess].users[*].uuid
+      - path: inbounds[type=vless].users[*].uuid
+      - path: inbounds[type=tuic].users[*].uuid
+      - path: outbounds[type=vmess].uuid
+      - path: outbounds[type=vless].uuid
+      - path: outbounds[type=tuic].uuid
+
+  - id: xray-core
+    sources:
+      - url: https://github.com/XTLS/Xray-core/blob/v26.11.9/infra/conf/vmess.go
+        version: v26.11.9
+      - url: https://github.com/XTLS/Xray-core/blob/v26.11.9/infra/conf/vless.go
+        version: v26.11.9
+    paths:
+      - path: inbounds[protocol=vmess].settings.clients[*].id
+      - path: inbounds[protocol=vless].settings.clients[*].id
+      - path: inbounds[protocol=vmess].settings.users[*].id
+      - path: inbounds[protocol=vless].settings.users[*].id
+      - path: outbounds[protocol=vmess].settings.vnext[*].users[*].id
+      - path: outbounds[protocol=vless].settings.vnext[*].users[*].id
+      - path: outbounds[protocol=vmess].settings.id
+      - path: outbounds[protocol=vless].settings.id
+
   - id: mihomo
     sources:
       - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/config/config.go#L414

@@ -120,6 +120,43 @@ it('masks Mihomo TUIC outbound UUIDs and inbound passwords without changing keys
   assert.equal(redactor.restore(result.text).value, source);
 });
 
+it('masks sing-box and Xray authentication identifiers only on verified protocol paths', () => {
+  const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault() });
+  const secrets: string[] = [];
+  const next = () => {
+    const uuid = randomUUID();
+    secrets.push(uuid);
+    return uuid;
+  };
+  const keep = randomUUID();
+  const singProtocols = ['vless', 'vmess', 'tuic'];
+  const xrayProtocols = ['vless', 'vmess'];
+  const source = JSON.stringify({
+    inbounds: [
+      ...singProtocols.map(type => ({ type, users: [{ uuid: next() }] })),
+      ...xrayProtocols.flatMap(protocol => [
+        { protocol, settings: { clients: [{ id: next() }] } },
+        { protocol, settings: { users: [{ id: next() }] } },
+      ]),
+      { type: 'mixed', users: [{ uuid: keep }] },
+      { protocol: 'trojan', settings: { clients: [{ id: keep }] } },
+    ],
+    outbounds: [
+      ...singProtocols.map(type => ({ type, uuid: next() })),
+      ...xrayProtocols.flatMap(protocol => [
+        { protocol, settings: { vnext: [{ users: [{ id: next() }] }] } },
+        { protocol, settings: { id: next() } },
+      ]),
+      { type: 'direct', uuid: keep },
+      { protocol: 'freedom', settings: { id: keep } },
+    ],
+  });
+  const result = redactor.redact(source);
+  assert.deepEqual(result.hits.map(({ start, end }) => source.slice(start, end)), secrets);
+  assert.ok(result.text.includes(keep));
+  assert.equal(redactor.restore(result.text).value, source);
+});
+
 it('masks UUID credentials in scoped proxy sharing protocols', () => {
   const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault() });
   for (const scheme of ['vless', 'trojan', 'tuic', 'hy2', 'ss']) {

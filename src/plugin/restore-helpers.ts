@@ -25,13 +25,16 @@ const SHELL_UNSAFE_REASON =
 export type RestorePreparation =
   | { kind: 'passthrough' }
   | { kind: 'invalid'; reason: string }
-  | { kind: 'restored'; args: JsonValue };
+  | { kind: 'restored'; args: JsonValue; restoredValues: string[] };
 
 /** Validate and restore string leaves in a copy without changing the frozen pipeline arguments. */
-export function prepareRestoredExecution(redactor: Redactor, exec: ToolExecution): RestorePreparation {
+export function prepareRestoredExecution(
+  redactor: Redactor, exec: ToolExecution, preserveHandles: boolean,
+): RestorePreparation {
   // The pipeline snapshots the arguments as lossless JSON before invoking either hook.
   const args = exec.arguments as JsonValue;
   let changed = false;
+  const restoredValues = new Set<string>();
   let reason: string | undefined;
 
   function restore(value: JsonValue, topLevelField?: string): JsonValue {
@@ -43,6 +46,7 @@ export function prepareRestoredExecution(redactor: Redactor, exec: ToolExecution
         reason = `Cannot execute ${exec.name}: unknown redaction handle(s) (${result.unresolved.join(', ')}). Copy the complete handle from tool output or ask the user.`;
         return value;
       }
+      if (preserveHandles) return value;
       if (exec.name === 'bash' && topLevelField === 'command' && result.shellUnsafe.length > 0) {
         reason = SHELL_UNSAFE_REASON;
         return value;
@@ -56,6 +60,7 @@ export function prepareRestoredExecution(redactor: Redactor, exec: ToolExecution
           return value;
         }
       }
+      for (const restoredValue of result.restoredValues ?? []) restoredValues.add(restoredValue);
       changed = true;
       return result.value;
     }
@@ -69,7 +74,7 @@ export function prepareRestoredExecution(redactor: Redactor, exec: ToolExecution
   const restored = restore(args);
   if (reason !== undefined) return { kind: 'invalid', reason };
   if (!changed) return { kind: 'passthrough' };
-  return { kind: 'restored', args: restored };
+  return { kind: 'restored', args: restored, restoredValues: [...restoredValues] };
 }
 
 export function abortedResult(beforeDispatch: boolean): ToolExecutionResult {

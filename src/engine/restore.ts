@@ -8,6 +8,7 @@ import type { RestoreResult, Vault } from '../contracts.ts';
 export function restoreText(text: string, vault: Vault): RestoreResult {
   const unresolvedSet = new Set<string>();
   const shellUnsafeSet = new Set<string>();
+  const restoredSet = new Set<string>();
   const re = new RegExp(HANDLE_PATTERN.source, 'g');
 
   let out = '';
@@ -27,6 +28,7 @@ export function restoreText(text: string, vault: Vault): RestoreResult {
       if (!SHELL_SAFE.test(original)) {
         shellUnsafeSet.add(original);
       }
+      restoredSet.add(original);
       out += original;
     }
     lastIndex = match.index + fullHandle.length;
@@ -38,5 +40,6 @@ export function restoreText(text: string, vault: Vault): RestoreResult {
     value: out,
     unresolved: [...unresolvedSet],
     shellUnsafe: [...shellUnsafeSet],
+    restoredValues: [...restoredSet],
   };
 }

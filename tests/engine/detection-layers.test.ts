@@ -484,6 +484,61 @@ it('scores a random shell fallback without treating expansion syntax as secret',
   assert.equal(redactor.restore(arg).value, reference);
 });
 
+it('masks exact restored values in every result part and later in only the same session', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const sessionId = 'restoring-session';
+  const lowEntropy = 'mode';
+  const revision = 'v2.0.1';
+  const bare = randomUUID();
+  const short = 't_' + randomBytes(2).toString('hex');
+  const keep = `${revision} <API_KEY> ${'${VARIABLE}'} {{ var }} x`;
+  const parts = { texts: [`${lowEntropy}: ${keep}`, `cached ${bare}`], values: [{ msg: short, keep }] };
+  const res = redactor.redactResult(parts, {
+    sessionId, restoredValues: [lowEntropy, bare, short, ' ', '    ', 'x', revision, '<API_KEY>', '${VARIABLE}', '{{ var }}'],
+  });
+  const combined = JSON.stringify(res.parts);
+  for (const original of [lowEntropy, bare, short]) assert.ok(!combined.includes(original));
+  assert.ok(combined.includes(keep));
+  const echo = `current ${lowEntropy} ${bare} ${short}`;
+  assert.equal(redactor.redact(echo, { sessionId: 'other-session' }).text, echo);
+  const same = redactor.redact(echo, { sessionId });
+  for (const original of [lowEntropy, bare, short]) assert.ok(!same.text.includes(original));
+  assert.equal(redactor.restore(same.text).value, echo);
+});
+
+it('releases only the specified session and leaves already-issued handles restorable', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const a = 'p_' + randomBytes(2).toString('hex');
+  const b = 'q_' + randomBytes(2).toString('hex');
+  const srcA = `cached ${a}`;
+  const srcB = `cached ${b}`;
+  const maskedA = redactor.redact(srcA, { sessionId: 'A', restoredValues: [a] });
+  const maskedB = redactor.redact(srcB, { sessionId: 'B', restoredValues: [b] });
+  assert.notEqual(maskedA.text, srcA);
+  redactor.releaseSession('A');
+  assert.equal(redactor.redact(srcA, { sessionId: 'A' }).text, srcA);
+  assert.notEqual(redactor.redact(srcB, { sessionId: 'B' }).text, srcB);
+  assert.equal(redactor.restore(maskedA.text).value, srcA);
+  assert.equal(redactor.restore(maskedB.text).value, srcB);
+});
+
+it('masks origin-form HTTP request targets but does not treat local paths as requests', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const unrelated = randomUUID();
+  const uuid = randomUUID();
+  const password = 't_' + randomBytes(2).toString('hex');
+  const local = `local /sub/${unrelated}`;
+  const target = `"GET /sub/${uuid}?sort=latest&token=${password}&unused=<PLACEHOLDER> HTTP/2.0"`;
+  assert.equal(redactor.redact(local).text, local);
+  for (const source of [`127.0.0.1 - - ${target} 200 31`, JSON.stringify({ line: target })]) {
+    const fresh = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+    const result = fresh.redact(source);
+    assert.deepEqual(new Set(result.hits.map(h => source.slice(h.start, h.end))), new Set([uuid, password]));
+    assert.ok(result.text.includes('sort=latest') && result.text.includes('unused=<PLACEHOLDER>'));
+    assert.equal(fresh.restore(result.text).value, source);
+  }
+});
+
 it('contains short learned values to their session and ignores learned common words', () => {
   const vault = createMemoryVault();
   const redactor = createRedactor({ rules: baseRules(), formats: [], vault });

@@ -127,14 +127,14 @@ function redactReadResult(
   redactor: Redactor,
   outcome: ReadOutcome,
   ptcContent: ContentBlock[],
-  sessionId: string | undefined,
+  options: RedactOptions,
 ): ReadRedactOutcome {
   const joined = outcome.lines.map(line => line.text).join('\n');
   // Whole-file matching applies only to the file body, not the rendered envelope.
   const res = safeRedactResult(redactor, {
     texts: [joined],
     values: [outcome.path, ...extractTextBlocks(ptcContent)],
-  }, { filePath: outcome.path, sessionId });
+  }, { ...options, filePath: outcome.path });
   if (!res.ok) return { ok: false };
   const redactedText = res.result.parts.texts[0]!;
   const path = res.result.parts.values[0] as string;
@@ -203,16 +203,16 @@ export function redactPostExecute(
   result: Readonly<ToolExecutionResult>,
   downstream: PostToolDecision,
   deferredMessageIds: Set<string>,
+  restoredValues: string[] | undefined,
 ): PostToolDecision {
   recordDeferredMessages(deferredMessageIds, result.additionalContexts);
   recordDeferredMessages(deferredMessageIds, downstream.additionalContexts);
   const extraContexts = downstream.additionalContexts;
-  const sessionId = exec.agent?.id;
+  const options: RedactOptions = { sessionId: exec.agent?.session.id, restoredValues };
 
   if (downstream.kind === 'block') {
     const texts = extractTextBlocks(downstream.feedback);
-    if (texts.length === 0) return downstream;
-    const res = safeRedactResult(redactor, { texts, values: [] }, { sessionId });
+    const res = safeRedactResult(redactor, { texts, values: [] }, options);
     if (!res.ok) return withheldBlock(extraContexts);
     const projected = projectTextBlocks(downstream.feedback, res.result.parts.texts);
     if (!projected.changed) return downstream;
@@ -223,7 +223,7 @@ export function redactPostExecute(
     const targetBlocks = downstream.content ?? result.content;
     const blockTexts = extractTextBlocks(targetBlocks);
     const errMsg = result.error.message;
-    const res = safeRedactResult(redactor, { texts: [...blockTexts, errMsg], values: [] }, { sessionId });
+    const res = safeRedactResult(redactor, { texts: [...blockTexts, errMsg], values: [] }, options);
     if (!res.ok) return withheldBlock(extraContexts);
 
     const nextBlockTexts = res.result.parts.texts.slice(0, blockTexts.length);
@@ -248,7 +248,7 @@ export function redactPostExecute(
   const targetContent = downstream.content ?? result.content;
   const replaceValue = isPtcInner || downstream.value !== undefined;
   if (exec.name === 'read' && (replaceValue || downstream.content === undefined) && isReadOutcome(targetValue)) {
-    const readRes = redactReadResult(redactor, targetValue, isPtcInner ? targetContent : [], sessionId);
+    const readRes = redactReadResult(redactor, targetValue, isPtcInner ? targetContent : [], options);
     if (!readRes.ok) return withheldBlock(extraContexts);
     if (!readRes.changed) {
       return readRes.projected.changed
@@ -270,7 +270,7 @@ export function redactPostExecute(
   const res = safeRedactResult(
     redactor,
     { texts: contentTexts, values },
-    { sessionId, filePath },
+    { ...options, filePath },
   );
   if (!res.ok) return withheldBlock(extraContexts);
 
