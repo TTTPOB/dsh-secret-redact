@@ -26,6 +26,8 @@ export interface PluginConfig {
   formatsPath?: string;
   /** Tool names whose arguments must retain handles even during execution. */
   preserveHandleTools?: string[];
+  /** Tool names added to preserveHandleTools without replacing its defaults. */
+  extraPreserveHandleTools?: string[];
   /** Statistical detector parameter overrides. */
   statistical?: Partial<StatisticalOptions>;
 }
@@ -36,6 +38,7 @@ export const Config: Schema<PluginConfig> = Schema.object({
   rulesPath: Schema.string().min(1),
   formatsPath: Schema.string().min(1),
   preserveHandleTools: Schema.array(Schema.string().min(1)).default([...DEFAULT_PRESERVE_HANDLE_TOOLS]),
+  extraPreserveHandleTools: Schema.array(Schema.string().min(1)).default([]),
   statistical: Schema.object({
     minLength: Schema.number().min(1),
     maxCharsPerToken: Schema.number().min(0.1),

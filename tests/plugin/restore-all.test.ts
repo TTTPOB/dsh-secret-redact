@@ -374,7 +374,7 @@ test('disposing a real session releases its learned short credential state', asy
   await owner.dispose();
   assert.ok(redactor.redact(text, { sessionId }).text === text, 'a disposed session must forget propagation evidence');
 });
-test('plugin configuration can keep handles in a custom tool', async (t) => {
+for (const config of [{ preserveHandleTools: ['inspect_payload'] }, { extraPreserveHandleTools: ['inspect_payload'] }]) test(`plugin configuration can keep handles in a custom tool (${Object.keys(config)[0]})`, async (t) => {
   const original = synthShortSecret();
   let handle = '';
   const rig = await createDshTestRig({ script: [
@@ -383,7 +383,7 @@ test('plugin configuration can keep handles in a custom tool', async (t) => {
   ] });
   t.after(() => rig.dispose());
   handle = `[::redaction__${createFileVault(rig.vaultDir).put(original)}]`;
-  await rig.ctx.plugin(secretRedact, { vaultDir: rig.vaultDir, preserveHandleTools: ['inspect_payload'] });
+  await rig.ctx.plugin(secretRedact, { vaultDir: rig.vaultDir, ...config });
   let received: string | undefined;
   rig.ctx.tools.register(probe((token) => { received = token; }));
   const agent = await rig.createAgent();

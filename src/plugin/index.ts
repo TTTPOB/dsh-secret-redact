@@ -49,5 +49,7 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
     ...(config.statistical !== undefined ? { statistical: config.statistical } : {}),
   });
 
-  wireSecretRedactor(ctx, redactor, { preserveHandleTools: config.preserveHandleTools });
+  wireSecretRedactor(ctx, redactor, {
+    preserveHandleTools: [...(config.preserveHandleTools ?? []), ...(config.extraPreserveHandleTools ?? [])],
+  });
 }
