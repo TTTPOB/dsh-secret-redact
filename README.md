@@ -30,7 +30,7 @@
 | `rulesPath` | 包内 `rules/redaction-rules.yaml` | 字段名、软件配置路径、整文件规则、补充格式和不脱敏的格式。 |
 | `formatsPath` | 包内 `rules/gitleaks.generated.json` | 从 gitleaks 转换来的凭据格式规则。 |
 | `statistical.minLength` | `12` | 统计检测的最短候选长度。 |
-| `preserveHandleTools` | 委派、消息、压缩摘要、任务、目标、计划、定时、提问类工具（完整名单见 `src/plugin/config.ts`） | 这些工具的参数会成为模型可见文本，执行时保留 handle 不还原。设置后整表替换默认名单。 |
+| `preserveHandleTools` | 委派、消息、压缩摘要、任务、目标、计划、定时、提问类工具，以及把参数转交其他模型的 `web_search`、OAR 子代理和 Stagehand 工具（完整名单见 `src/plugin/config.ts`） | 这些工具的参数会成为模型可见文本，执行时保留 handle 不还原。设置后整表替换默认名单。 |
 | `statistical.maxCharsPerToken` | `2.5` | 候选串在 `cl100k_base` 下平均每个 token 的字符数不超过此值时，视为随机串。 |
 
 ## 检测方式

@@ -11,6 +11,8 @@ export const DEFAULT_PRESERVE_HANDLE_TOOLS = [
   'subagent', 'subagent_fork', 'send_message', 'workflow', 'ralph',
   'team_task_create', 'team_task_update', 'todo_write', 'create_goal', 'update_goal',
   'schedule_create', 'schedule_edit', 'exit_plan_mode', 'ask_user_question',
+  // These forward arguments into another model request (search, OAR agents, Stagehand).
+  'web_search', 'subagent_oar', 'stagehand_act', 'stagehand_observe', 'stagehand_extract',
 ] as const;
 
 export interface PluginConfig {
