@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { findCapturingGroups } from '../../scripts/import-gitleaks.mjs';
-import { createMemoryVault, createRedactor, loadRuleFile } from '../../src/engine/index.ts';
+import { createMemoryVault, createRedactor, loadFormatRules, loadRuleFile } from '../../src/engine/index.ts';
+import { compileFormatRules, scanFormatRules } from '../../src/engine/format.ts';
+import { parseStructuredDocuments } from '../../src/engine/structured.ts';
 
 const rules = loadRuleFile('rules/redaction-rules.yaml');
 
@@ -28,6 +30,64 @@ it('keeps supported DSH handles and spill paths usable in tool outputs', () => {
     const value = { identifier: id };
     assert.deepEqual(redactor.redactResult({ texts: [], values: [value] }).parts.values, [value]);
   }
+});
+
+it('keeps DSH integration and provider IDs intact in logs and structured values', () => {
+  const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault() });
+  const hex = (bytes: number) => randomBytes(bytes).toString('hex');
+  const base62 = () => hex(11).replace(/[a-f]/g, (ch) => ch.toUpperCase());
+  const call = `call_${hex(16)}`;
+  const item = `fc_${hex(25)}`;
+  const tool = `toolu_01${base62()}`;
+  for (const id of [
+    `webhook-${randomUUID()}`,
+    `schedule-${randomUUID()}`,
+    `mod-${randomUUID()}`,
+    call,
+    `call_${randomBytes(17).toString('base64url')}`,
+    `call_${hex(12)}`,
+    `call_${randomBytes(20).toString('base64url')}`,
+    `call_${randomBytes(22).toString('base64url')}`,
+    item,
+    tool,
+    `srvtoolu_01${base62()}`,
+    `resp_${hex(16)}`,
+    `msg_${hex(25)}`,
+    `msg_01${base62()}`,
+    `rs_${hex(25)}`,
+    `rs_${randomBytes(31).toString('base64url').slice(0, 41)}`,
+    `${call}|${item}`,
+    `${tool}|${item}:ptc:${randomInt(1, 99)}:ptc:${randomInt(1, 99)}`,
+  ]) {
+    for (const source of [`reported: ${id}.`, JSON.stringify({ identifier: id })]) {
+      assert.equal(redactor.redact(source).text, source);
+    }
+    const value = { identifier: id };
+    assert.deepEqual(redactor.redactResult({ texts: [], values: [value] }).parts.values, [value]);
+  }
+});
+
+it('does not exempt malformed, embedded, or credential-field provider IDs', () => {
+  const redactor = createRedactor({
+    rules, formats: [], vault: createMemoryVault(), statistical: { maxCharsPerToken: 5 },
+  });
+  const call = `call_${randomBytes(16).toString('hex')}`;
+  const item = `fc_${randomBytes(16).toString('hex')}`;
+  for (const value of [
+    `other${call}`,
+    `${call}x`,
+    `call_${randomBytes(13).toString('hex')}`,
+    `${call}:ptc:bad`,
+    `${call}|sk-${randomBytes(16).toString('hex')}`,
+    `other_${randomBytes(12).toString('hex')}|${item}`,
+  ]) {
+    const source = `reported: ${value}`;
+    const result = redactor.redact(source);
+    assert.ok(!result.text.includes(value));
+    assert.equal(redactor.restore(result.text).value, source);
+  }
+  const source = JSON.stringify({ password: call });
+  assert.ok(!redactor.redact(source).text.includes(call));
 });
 
 it('keeps ordinary UUIDs in logs and structured values but masks a sensitive field', () => {
@@ -114,6 +174,56 @@ describe('rule files structural and cross-file invariants', () => {
   it('all notSecret.formats compile cleanly', () => {
     for (const fmt of ruleFile.notSecret.formats) {
       new RegExp(fmt.pattern, fmt.flags || '');
+    }
+  });
+
+  it('never exempts a credential span extracted by a format rule from a positive fixture', () => {
+    const imported = loadFormatRules('rules/gitleaks.generated.json');
+    const formats = compileFormatRules([...imported, ...rules.formats]);
+    const exemptions = rules.notSecret.formats.map(({ id, pattern, flags }) => ({
+      id, complete: new RegExp(`^(?:${pattern})$`, (flags ?? '').replace(/[gy]/g, '')),
+    }));
+    // A raw 40-hex value is treated as a Git hash by statistics, but these
+    // contextual formats must still cover it in the final projection.
+    const existingGitShaOverlap = new Set([
+      'curl-auth-header', 'cisco-meraki-api-key', 'sendbird-access-token', 'sourcegraph-access-token',
+    ]);
+    const check = (source: string, id: string, matching: typeof formats) => {
+      const scopes = parseStructuredDocuments(source)?.scopes ?? [];
+      const hits = scanFormatRules(source, source.toLowerCase(), matching, scopes);
+      assert.ok(hits.length > 0, `${id} must exercise a credential format`);
+      for (const hit of hits) {
+        for (const { id: exemptId, complete } of exemptions) {
+          if (!complete.test(hit.value)) continue;
+          assert.ok(exemptId === 'git-sha1' && existingGitShaOverlap.has(id),
+            `${exemptId} exempts a positive for ${id}`);
+          const redactor = createRedactor({ rules, formats: imported, vault: createMemoryVault() });
+          assert.ok(!redactor.redact(source).text.includes(hit.value), `${id} must override the Git hash exemption`);
+        }
+      }
+    };
+    const hex = (bytes: number) => randomBytes(bytes).toString('hex');
+    const fixtures = [
+      ['sub2api-api-key', `sub2api_api_key: sk-${hex(32)}`],
+      ['stripe-access-token', `rk_live_${hex(12)}`],
+      ['firecrawl-api-key', `firecrawl_api_key: fc-${hex(16)}`],
+      ['github-pat', `ghp_${hex(18)}`],
+      ['proxy-share-userinfo', `vless://${randomUUID()}@edge.example.test:443`],
+    ];
+    for (const [id, source] of fixtures) {
+      check(source, id, formats.filter(r => r.id === id));
+    }
+
+    // The full public upstream corpus is optional; core fixtures above always run in CI.
+    const path = 'eval/downloads/gitleaks-samples.json';
+    if (!existsSync(path)) return;
+    for (const entry of JSON.parse(readFileSync(path, 'utf8'))) {
+      const matching = formats.filter(r => r.id === entry.ruleId ||
+        (r.id.startsWith(entry.ruleId + '-') && /^\d+$/.test(r.id.slice(entry.ruleId.length + 1))));
+      if (matching.length === 0) continue;
+      for (const source of (entry.tps ?? Object.values(entry.pathTps ?? {})) as string[]) {
+        check(source, entry.ruleId, matching);
+      }
     }
   });
 

@@ -716,6 +716,41 @@ const versionedIdentifierPositives = Array.from({ length: 24 }, (_, i) => {
   return { secret, text: `Error: rejected entry ${secret}` };
 });
 
+// Keep the previous corpus byte-for-byte stable when adding fresh ID probes.
+const BASE64URL = ALNUM + '-_';
+for (let i = 0; i < 4; i++) {
+  const call = `call_${randChars(HEX, 32)}`;
+  const item = `fc_${randChars(HEX, 50)}`;
+  const toolUse = `toolu_01${randChars(ALNUM, 22)}`;
+  const fixtures = {
+    webhook: `webhook-${randUuid()}`,
+    schedule: `schedule-${randUuid()}`,
+    mod: `mod-${randUuid()}`,
+    call23: `call_${randChars(BASE64URL, 23)}`,
+    call24: `call_${randChars(ALNUM, 24)}`,
+    call27: `call_${randChars(BASE64URL, 27)}`,
+    call30: `call_${randChars(BASE64URL, 30)}`,
+    call,
+    item,
+    toolUse,
+    serverTool: `srvtoolu_01${randChars(ALNUM, 22)}`,
+    response: `resp_${randChars(HEX, i % 2 === 0 ? 32 : 50)}`,
+    message: `msg_${randChars(HEX, i % 2 === 0 ? 50 : 32)}`,
+    anthropicMessage: `msg_01${randChars(ALNUM, 22)}`,
+    reasoning: `rs_${randChars(i % 2 === 0 ? BASE64URL : HEX, i % 2 === 0 ? 41 : 32)}`,
+    combined: `${call}|${item}`,
+    ptc: `${toolUse}|fc_${randChars(HEX, 32)}:ptc:${randInt(1, 99)}`,
+  };
+  for (const [kind, id] of Object.entries(fixtures)) {
+    statisticalNegatives.push({
+      id: `stat-neg-provider-id-${i + 1}-${kind}`,
+      split: i < 2 ? 'tune' : 'holdout',
+      category: 'dsh-provider-id',
+      text: i % 2 === 0 ? `Reported ${id}` : JSON.stringify({ identifier: id }),
+    });
+  }
+}
+
 mkdirSync(OUT_DIR, { recursive: true });
 const outPath = join(OUT_DIR, 'dataset.json');
 writeFileSync(

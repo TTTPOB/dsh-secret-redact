@@ -45,7 +45,7 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
   - 非 ASCII 文本不走这条检测。
 - 格式约定：
   - 普通日志和无凭据上下文的 JSON 值中的裸 UUID 不打分；凭据字段、URL 密码与凭据查询参数、代理分享链接和已知值仍照常遮蔽。URL 路径段中的 UUID 仍遮蔽，例如 WebSocket 和订阅路径。
-  - 固定格式的 DSH 会话 ID、目标 ID、已知 job kind 的任务 ID 和 spill 路径跳过统计评分；不对任意前缀或 provider 生成的调用 ID 放行。
+  - 固定格式的 DSH 会话、计划、目标、已知 job kind 的任务、Claude mods 调用及 spill 路径跳过统计评分。观察到的 OpenAI / Anthropic 调用、响应与条目 ID 只有前缀、长度和字符集都匹配才跳过；Responses 的 `call_id|fc_…` 组合、后接 `:ptc:<序号>` 的已知调用 ID 也适用。未识别的 provider 变体、未标记的复合尾段和格式或字段规则命中仍正常检测。
   - 恰好 40 位的纯 hex 跳过（git commit；mask 后模型无法对应 7 位短 hash）。仅 GitHub 的仓库 `blob`、`tree`、`commit` URL 中，紧接路由的短 hex ref 也跳过。
   - 64 位 hex 正常检测（`openssl rand -hex 32` 的产物），但前面紧跟摘要前缀时跳过：`sha256:`、`@sha256:`；npm integrity 形式 `sha512-<base64>` 也跳过。
   - 其他 hash、digest 的 mask 与否不计分（评测中的 don't-care 类）。
@@ -119,7 +119,7 @@ Tool output and agent messages pass through a credential redactor before you see
 4. 对照：同一数据上跑 gitleaks，看新增捕获和新增误伤。
 5. 端到端：8 条任务（2 条 read→edit、2 条 git/ID 操作、2 条 PTC 成功与 catch、1 条后台 job、1 条子代理回传），其中触发一次长 stderr spill 并回读。检查 mock provider 请求里有没有原值、任务结果是否正确。
 
-另用固定种子生成 DSH 运行时负样本（模型和子代理路由、会话和任务 ID、spill、shell 片段）与普通 UUID 负样本，分别报告误改率。用带随机后缀的版本化字符串检查词段豁免是否降低阳性覆盖，并单独检查 URL 路径和分享链接中的 UUID。小样本用于比较方案和定位失误，不代表线上概率；尤其不能排除恰好由英文词与短版本号构成的无上下文凭据。
+另用固定种子生成 DSH 运行时负样本（模型和子代理路由、会话和任务 ID、spill、shell 片段）、provider / PTC ID 和普通 UUID 负样本，分别报告误改率。用带随机后缀的版本化字符串检查词段豁免是否降低阳性覆盖，并单独检查 URL 路径和分享链接中的 UUID。小样本用于比较方案和定位失误，不代表线上概率；尤其不能排除恰好由英文词与短版本号构成的无上下文凭据。
 
 ## 已知盲区
 

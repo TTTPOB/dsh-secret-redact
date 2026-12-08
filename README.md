@@ -50,7 +50,7 @@
 
 - 40 位十六进制的 git commit，以及 GitHub `blob`/`tree`/`commit` 链接里的短 SHA
 - 由单词和短版本号组成的标识，例如模型名 `gpt-6.2-sol`
-- 常见的 DSH 标识：会话 ID、消息 ID、bash 任务 ID、spill 文件名等（webhook 会话、provider 调用 ID、schedule ID 仍可能被遮）
+- 前缀、长度和字符集都对得上的 DSH 标识（会话、消息、bash 任务、webhook、schedule、spill 文件名等），以及 OpenAI、Anthropic 的工具调用、响应和条目 ID（含 PTC 派生 ID）。格式不认识的 ID 照常检测
 - `sha256:` 和 `sha512-` 形式的摘要
 - npm 包名和 pnpm 版本串
 - 占位符：`<UPPER_SNAKE_CASE>`、`${VAR}`、`{{ var }}`

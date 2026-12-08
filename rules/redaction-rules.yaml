@@ -1150,6 +1150,17 @@ notSecret:
   formats:
     - id: dsh-session-id
       pattern: '(?:(?<=-)|(?<![A-Za-z0-9_+./-]))session-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
+    # randomUUID() at the webhook, schedule and Claude mods producers.
+    - id: dsh-webhook-schedule-id
+      pattern: '(?<![A-Za-z0-9_+./|-])(?:webhook|schedule)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![A-Za-z0-9_+|/-]|\.[A-Za-z0-9]|:[A-Za-z0-9_:-])'
+    - id: dsh-claude-mod-call-id
+      pattern: '(?<![A-Za-z0-9_+./|-])mod-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?::ptc:[0-9]+)*(?![A-Za-z0-9_+|/-]|\.[A-Za-z0-9]|:[A-Za-z0-9_:-])'
+    # Observed provider metadata widths. The Responses adapter joins call and item IDs
+    # with a pipe; DSH appends :ptc:<sequence> to the complete parent call ID.
+    - id: provider-tool-call-id
+      pattern: '(?<![A-Za-z0-9_+./|-])(?:call_(?:[a-f0-9]{32}|[A-Za-z0-9]{24}|[A-Za-z0-9_-]{23}|[A-Za-z0-9_-]{27}|[A-Za-z0-9_-]{30})|toolu_[A-Za-z0-9]{24}|srvtoolu_01[A-Za-z0-9]{22})(?:\|fc_(?:[a-f0-9]{32}|[a-f0-9]{50}))?(?::ptc:[0-9]+)*(?![A-Za-z0-9_+|/-]|\.[A-Za-z0-9]|:[A-Za-z0-9_:-])'
+    - id: provider-response-item-id
+      pattern: '(?<![A-Za-z0-9_+./|-])(?:(?:fc|msg|resp|rs)_(?:[a-f0-9]{32}|[a-f0-9]{50})|msg_01[A-Za-z0-9]{22}|rs_[A-Za-z0-9_-]{41})(?![A-Za-z0-9_+|/-]|\.[A-Za-z0-9]|:[A-Za-z0-9_:-])'
     - id: dsh-compact-session-id
       pattern: '(?<![A-Za-z0-9_+./-])session-[0-9a-fA-F]{32}(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
     - id: dsh-goal-id
