@@ -530,7 +530,9 @@ it('masks origin-form HTTP request targets but does not treat local paths as req
   const local = `local /sub/${unrelated}`;
   const target = `"GET /sub/${uuid}?sort=latest&token=${password}&unused=<PLACEHOLDER> HTTP/2.0"`;
   assert.equal(redactor.redact(local).text, local);
-  for (const source of [`127.0.0.1 - - ${target} 200 31`, JSON.stringify({ line: target })]) {
+  // Nginx JSON log_format writes $request as a plain string value without inner quotes.
+  const jsonRequest = JSON.stringify({ request: target.slice(1, -1), status: 200 });
+  for (const source of [`127.0.0.1 - - ${target} 200 31`, JSON.stringify({ line: target }), jsonRequest]) {
     const fresh = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
     const result = fresh.redact(source);
     assert.deepEqual(new Set(result.hits.map(h => source.slice(h.start, h.end))), new Set([uuid, password]));

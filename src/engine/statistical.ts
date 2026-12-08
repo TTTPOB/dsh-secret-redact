@@ -383,6 +383,9 @@ function trimUrlTrailingPunct(text: string, start: number, end: number): number 
   return e;
 }
 
+const BARE_REQUEST_LINE_RE =
+  /^\s*(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE) (\/[^\s#]*) HTTP\/\d(?:\.\d)?\s*$/d;
+
 /**
  * Inspect URL credentials and path/query candidates, also accepting origin-form
  * targets inside quoted HTTP access-log request lines.
@@ -405,6 +408,13 @@ export function scanUrls(
     if (isCoveredByAnySpan(start, end, skipSpans)) continue;
     urlRanges.push({ start, end });
     scanUrlPathAndQuery(text, start, end, compiledRules, statsOpts, hits);
+  }
+  // A string that is exactly one request line, such as a decoded JSON log `request` field.
+  const bare = BARE_REQUEST_LINE_RE.exec(text)?.indices?.[1];
+  if (bare && !isCoveredByAnySpan(bare[0], bare[1], skipSpans) &&
+    !urlRanges.some((r) => r.start === bare[0] && r.end === bare[1])) {
+    urlRanges.push({ start: bare[0], end: bare[1] });
+    scanUrlPathAndQuery(text, bare[0], bare[1], compiledRules, statsOpts, hits);
   }
 
   const re = new RegExp(URL_RE.source, 'g');
