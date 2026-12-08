@@ -24,11 +24,11 @@
 
 vault 中保存的是被替换的**原始源文本**（包含输出里的转义和引号写法），保证 `restore(redact(text)) === text`，edit 的 `old_string` 能逐字匹配。结构化文本中，标量含转义或 YAML 折叠、又没有可靠的偏移映射时，不猜偏移，整段原始标量一起 mask。
 
-占位符约定：值整体是 `<UPPER_SNAKE_CASE>`（如 `<API_KEY>`）或纯变量引用（`${VAR}`、`{{ var }}`）时，各层都不 mask。带默认值的引用（`${VAR:-x}`、`${VAR:=x}`）不算占位符，默认值就是变量未设置时的真实口令。系统提示词告诉模型这样写占位符。
+占位符约定：值整体是 `<UPPER_SNAKE_CASE>`（如 `<API_KEY>`）或纯变量引用（`${VAR}`、`{{ var }}`）时，各层都不 mask。简单 shell 展开中的变量名、数字下标和运算符不是统计候选；`${VAR:-x}`、`${VAR:=x}` 的默认值 `x` 仍会单独评分，敏感字段直接遮住默认值。完整支持的语法限于单行、不嵌套的简单展开；含转义的结构化字符串仍按源文本偏移映射和回退规则处理。
 
 结构化 value 中敏感字段的值是数字时同样 mask，换成 handle 字符串，vault 存它的十进制写法。布尔类型的叶子不 mask（文本里的 `true` 若恰好等于已知凭据，仍会被已知值传播遮住）。Host 会按工具的输出 schema 校验替换后的 value，数字换成字符串会校验失败，所以需要替换 value 时（PTC 内层调用、下游插件替换了 value）扣留整个结果，只返回“输出被扣留”的说明；默认原生路径只替换渲染文本，不受影响。
 
-解码后的语义值（JSON `\u` 转义、YAML 转义或折叠、带引号赋值的右侧内容）在本进程内记入只用于传播的已知集合，之后的结果里出现解码形式也会被遮住；vault 仍只存原始源文本，供还原使用。
+解码后的语义值（JSON `\u` 转义、YAML 转义或折叠、带引号赋值的右侧内容）符合已知值传播条件时，在当前会话内记录；vault 只保存供逐字还原的原始源文本。
 
 ### ① 统计检测（主检测器）
 
@@ -40,12 +40,13 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
   - 结构化输出（JSON、YAML、TOML、env、INI）优先解析成键值，对字符串叶子打分；解析失败的残片（破损 JSON、报错回显）按引号、赋值符、空白和外层括号切出值的范围。
   - 引号或已知字段给出边界时，值内部的 `-_.+/=!:,@` 不再切。裸串先取完整的紧凑 token（可含混合标点），不要用 `\w+` 截一段。只在能识别为赋值的位置切第一个 `=`，Base64 尾部的 `=` 和密码中间的 `=` 保留。
   - 完整 URL、普通文件路径、代码标识符不整体打分。但 URL 的 userinfo 密码、查询参数的值、URL 路径段要单独打分（用户的 WS 路径就是 secret）。
-  - 可分解为普通英文词的标识符（如 `connectionPoolTimeout`）作为负证据，但不豁免赋值右侧的值。
+  - 可分解为普通英文词的标识符（如 `connectionPoolTimeout`）作为负证据。版本化小写名称和斜杠分隔的路由（含模型路由、子代理路径）按 `-`、`.`、`/` 切分；至少有两个易分词的英文词段或常用缩写，允许短版本号，有非词段就继续评分。这也适用于赋值右侧；字段、格式规则和已知值传播不受影响。
   - `data:image/...;base64,` 等明确的媒体载荷整体跳过，不逐片进 vault。
   - 非 ASCII 文本不走这条检测。
 - 格式约定：
-  - UUID 一律 mask（VMess/VLESS 的 id、TUIC uuid、Hysteria 密码常是 UUID）。
-  - 恰好 40 位的纯 hex 跳过（git commit；mask 后模型无法对应 7 位短 hash）。
+  - 普通日志和无凭据上下文的 JSON 值中的裸 UUID 不打分；凭据字段、URL 密码与凭据查询参数、代理分享链接和已知值仍照常遮蔽。URL 路径段中的 UUID 仍遮蔽，例如 WebSocket 和订阅路径。
+  - 固定格式的 DSH 会话 ID、目标 ID、已知 job kind 的任务 ID 和 spill 路径跳过统计评分；不对任意前缀或 provider 生成的调用 ID 放行。
+  - 恰好 40 位的纯 hex 跳过（git commit；mask 后模型无法对应 7 位短 hash）。仅 GitHub 的仓库 `blob`、`tree`、`commit` URL 中，紧接路由的短 hex ref 也跳过。
   - 64 位 hex 正常检测（`openssl rand -hex 32` 的产物），但前面紧跟摘要前缀时跳过：`sha256:`、`@sha256:`；npm integrity 形式 `sha512-<base64>` 也跳过。
   - 其他 hash、digest 的 mask 与否不计分（评测中的 don't-care 类）。
 
@@ -66,16 +67,17 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 
 ### 已知值传播
 
-某个值被①②③任一层抓到后进入 vault；之后它在任何输出里裸露出现，按子串直接替换。这只是传播，不是独立的检测层。不从 SOPS 预加载。
+①②③ 任一层命中的原始值进入 vault。传播按子串匹配，分两种来源：
+
+- 当前会话：本次检测发现的值（含解码后别名）达到 4 字符即可用于同一工具结果和之后的同会话输出；根会话和子会话各自记录，Host 重启后不保留。
+- 全局 vault：读入时只传播至少 8 字符且通过统计候选判据或完整命中可靠格式的值。跨会话从更长的候选开始，减少短值在无关文本中碰撞；不删除 vault 里的旧条目，恢复 handle 不受影响。
+- 两种来源都排除占位符、既有 handle 或其前缀、短版本号和常见纯字母词（用小写词的 BPE 可分词程度判断）。在敏感字段原位被遮蔽并不意味着一定进入传播集合。不从 SOPS 预加载。
 
 ## 还原
 
-- 只还原完整 handle；截断、拼接、变形的 handle 不猜测。
-- bash：在命令里还原完整 handle，原值必须匹配 `^[A-Za-z0-9._~+/=-]+$`，否则拒绝执行本次命令并提示模型改用环境变量等方式。命令中含有 vault 里查不到的 handle 时也拒绝。
-- edit：`old_string` 中的 handle 还原；`new_string` 中原样保留的 handle 还原。
-- PTC：不替换 JS 源码，只在 `tools.bash` 等子调用的已解析参数中还原。
-- 展示、审计、会话日志中的参数一律保持 handle 形式。
-- 还原发生在本地执行边界，模型和会话日志都看不到原值。注意 DSH 的工具参数在进入 pipeline 时被 deep-freeze，`tools/pre-execute` 不能改参数，around-dispatch（`tools/execute`）只能替换 signal；还原的接入点需要在实现阶段核实（见下）。
+- 原生和 PTC 内层调用都递归遍历参数里的字符串叶子（包括对象、数组中的字符串）；仅还原已知的完整 handle，不改键名，不猜测截断或变形的 handle。`run_code` 是执行器的传输入口，不是注册工具；程序源码保持原样，内层调用收到解析后的参数再还原。
+- `tools/pre-execute` 在审批和 guard 前拒绝未知的完整 handle。`bash.command` 另要求恢复出的每个值只包含 `A–Z a–z 0–9 . _ ~ + / = -`；`edit.new_string` 只能使用 `edit.old_string` 中已有的 handle，每个 handle 的次数不得增加。拒绝原因不含原值。
+- DSH 在执行流水线入口把参数深冻结；`tools/execute` 只把还原的参数副本交给已注册的工具执行体。传给工具执行体的 `exec` 和审批、guard、工具调用日志仍保留 handle。
 
 ## 系统提示词
 
@@ -84,10 +86,10 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 ```text
 # Credential redaction
 
-Tool output passes through a credential redactor before you see it. Values that look like credentials are replaced with handles of the form `[::redaction__<hex id>]`. The same value always gets the same handle, so two identical handles refer to the same value.
+Tool output and agent messages pass through a credential redactor before you see them. Values that look like credentials are replaced with handles of the form `[::redaction__<hex id>]`. The same value always gets the same handle, so two identical handles refer to the same value.
 
-- Use a handle wherever you need its value. In bash commands and in the edit tool's old_string and new_string, complete handles are replaced with the original value right before execution. Copy the whole handle; a truncated or altered handle cannot be restored.
-- A command is rejected when it contains an unknown handle or a value with shell-special characters. Tell the user if that blocks the task.
+- Use a handle wherever you need its value. Complete handles in any tool's string arguments are replaced with the original values right before the tool executes, including tool calls inside run_code. In run_code, pass handles as tool arguments; do not expect handles in the program itself to be replaced. Copy the whole handle; a truncated or altered handle cannot be restored.
+- A tool call is rejected if its arguments contain an unknown handle. A bash command is also rejected if restoring a handle would insert shell-special characters. Tell the user if that blocks the task.
 - Do not try to recover a redacted value. Do not decode, encode, split, reverse, hash, or transform it, and do not print it through another tool or format. If a task needs the plaintext, ask the user.
 - Redaction is best-effort and can miss credentials. Do not print whole configuration or credential files; extract only the fields you need (for example with jq), and keep error output from echoing file contents.
 - When you write a placeholder for a credential, use `<UPPER_SNAKE_CASE>` (for example `<API_KEY>`) or a variable reference such as `${API_KEY}`; other placeholder text may be redacted.
@@ -98,8 +100,9 @@ Tool output passes through a credential redactor before you see it. Values that 
 - 普通工具：`tools/post-execute` 返回 `accept.content` 替换展示内容。插件普通注册，不加 `prepend`，让 spill-policy（`prepend`、先 `await next()`）留在外层，它保存的就是脱敏后的文本。参考 `@deepseek-ai/dsh-spill-policy` 的 `src/index.ts`、`@deepseek-ai/dsh-tools` 的 `src/pipeline.ts`（`postExecute`）。
 - post-execute 不能同时替换 value 和 content，也改不了 `error.message`。失败结果命中时用 `block` 返回已脱敏的反馈，同时替换 message。
 - PTC：内层程序读 `value`；外层 run_code 的返回值、打印输出、catch 后打印的 `error.message` 都要脱敏。`tools/ptc-dispatch-log` 只影响本地留存副本，不进模型，可以不挂。参考 `@deepseek-ai/dsh-tool-executor-ptc` 的 `src/ptc.ts`。
-- 下一次模型请求由 `session.deriveMessages()` 构造；判断内容是否进入模型以它为准。参考 `@deepseek-ai/dsh-agent-loop` 的 `src/agent.ts`、`@deepseek-ai/dsh-tools` 的 `src/batch.ts`。
-- 还需逐一验证：后台 job 输出（job_output）、子代理回传的消息、additionalContexts。
+- 每步 `agent/pre-step` 在下游钩子返回 `enter` 后，只扫描此次待写入的新输入，包括消息文本和通知的 `source.summary`。默认扫描所有来源（包括新加入的来源）；根会话中的 `user` 消息原样保留，除非它的 ID 来自工具的 `additionalContexts`。子会话通过 `session.header.parentSession` 识别，也扫描 `user` 消息：DSH 在 `@deepseek-ai/dsh-subagent/src/manager.ts` 第 406–412 行把本地委派的初始 prompt 标成了 `user`，普通子代理、团队成员委派、workflow 子调用和 Ralph worker 共用这条路径。代理续发消息用 `agent-message`，旧 `team-message` 仍可解码。子会话中直接输入的人类消息也会被扫描。
+- `agent-instructions`（指令文件）和 `skill-catalog`（技能清单）按配置输入处理，不扫描，以保留原样。`runtime-context` 也不扫描：AgentLoop 在 `pre-step` 后重新渲染它，该钩子里的修改不会成为最终文本。运行时上下文可以包含当前工作目录等动态信息；不要把凭据放进这些配置或上下文字段。
+- `@deepseek-ai/dsh-agent-loop/src/agent.ts` 先把 `enter.messages` 写入日志，再以 `session.deriveMessages()` 构造冻结的模型请求。历史消息不再走 `pre-step`；`deriveMessages()` 在普通追加时只投影新增节点，重复请求复用已入库的脱敏消息。
 
 ## 规则维护
 
@@ -116,13 +119,14 @@ Tool output passes through a credential redactor before you see it. Values that 
 4. 对照：同一数据上跑 gitleaks，看新增捕获和新增误伤。
 5. 端到端：8 条任务（2 条 read→edit、2 条 git/ID 操作、2 条 PTC 成功与 catch、1 条后台 job、1 条子代理回传），其中触发一次长 stderr spill 并回读。检查 mock provider 请求里有没有原值、任务结果是否正确。
 
-小数字只用于比较方案和发现失败例，不代表线上概率。
+另用固定种子生成 DSH 运行时负样本（模型和子代理路由、会话和任务 ID、spill、shell 片段）与普通 UUID 负样本，分别报告误改率。用带随机后缀的版本化字符串检查词段豁免是否降低阳性覆盖，并单独检查 URL 路径和分享链接中的 UUID。小样本用于比较方案和定位失误，不代表线上概率；尤其不能排除恰好由英文词与短版本号构成的无上下文凭据。
 
 ## 已知盲区
 
 - 8–11 位短随机密码，既无字段名又无前缀时会漏。
 - 长串纯数字（cl100k 把三位数字打成一个 token）。
+- Mihomo TUIC 入站 `users` 映射只遮密码值，不遮 UUID 键；入站认证需要 UUID 和密码。出站 `uuid` 是凭据字段，会遮蔽。
 - 含空格或引号的密码，没有边界时可能只盖住一部分。
 - 两个运维仓库都没管理的软件，只靠统计检测。
 - 不经过 `tools/post-execute` 的工具结果：其他插件的 `tools/execute` wrapper 抛出的异常、结果规范化失败，会直接成为最终结果（见 `@deepseek-ai/dsh-tools` 的 `pipeline.ts` dispatch）。只有 wrapper 自己把凭据写进错误信息时才会泄露，实际中少见。彻底兜住需要在发往模型的请求上做出站过滤，而 harness 规定循环构造的请求是会话日志的纯函数、禁止改写（`llm/stream` 收到的是 deep-frozen 请求），因此需要 harness 新增接口，暂不处理。
-- 只防进入模型请求。edit 的 UI diff（`tool/result.meta`）由原始文件内容生成，会话日志和界面里可以看到原值，这不在防护范围内。
+- 只在本地 DSH 请求循环里处理工具结果和新注入消息。外部子代理后端的模型请求、已入库的历史和 `agent/pre-step` 之后重渲染的上下文不经过这个钩子。edit 的 UI diff（`tool/result.meta`）由原始文件内容生成，会话日志和界面里仍可能看到原值。

@@ -210,21 +210,25 @@ software:
 
   - id: mihomo
     sources:
-      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/config/config.go#L414
-        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/config/config.go#L414
+        version: 0455d0d28c4526937380505153e65a843d8612e8
       - url: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/config/config.go#L410-L460
         version: v1.19.31
-      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/listener/config/hysteria2.go#L12
-        version: 0455d0d28c526937380505153e65a843d8612e8
-      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/adapter/outbound/hysteria2.go#L48
-        version: 0455d0d28c526937380505153e65a843d8612e8
-      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/adapter/outbound/wireguard.go#L78
-        version: 0455d0d28c526937380505153e65a843d8612e8
-      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/adapter/outbound/vmess.go#L58
-        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/listener/config/hysteria2.go#L12
+        version: 0455d0d28c4526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/adapter/outbound/hysteria2.go#L48
+        version: 0455d0d28c4526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/adapter/outbound/wireguard.go#L78
+        version: 0455d0d28c4526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/adapter/outbound/vmess.go#L58
+        version: 0455d0d28c4526937380505153e65a843d8612e8
       - url: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/adapter/outbound/masque.go#L130-L151
         version: v1.19.31
       - url: https://wiki.metacubex.one/en/config/inbound/listeners/hysteria2/
+      - url: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/listener/inbound/tuic.go
+        version: v1.19.31
+      - url: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/adapter/outbound/tuic.go
+        version: v1.19.31
     paths:
       - path: secret
         note: Mihomo external controller API secret
@@ -235,6 +239,8 @@ software:
       - path: listeners[type=hysteria2].realm_opts.token
       - path: listeners[type=vmess].users[*].uuid
       - path: listeners[type=vless].users[*].uuid
+      - path: listeners[type=tuic].users.*
+        note: Key is UUID; value is password
       - path: listeners[type=shadowsocks].password
       - path: listeners[type=wireguard].private_key
       - path: listeners[*].ws_path
@@ -243,6 +249,7 @@ software:
       - path: proxies[type=hysteria2].obfs_password
       - path: proxies[type=vmess].uuid
       - path: proxies[type=vless].uuid
+      - path: proxies[type=tuic].uuid
       - path: proxies[type=ss].password
       - path: proxies[type=shadowsocks].password
       - path: proxies[type=trojan].password
@@ -969,6 +976,16 @@ software:
 
 # Custom formats not covered by pinned gitleaks rules.
 formats:
+  - id: proxy-share-userinfo
+    pattern: '(?<![A-Za-z0-9+.-])(?:vless|vmess|tuic|trojan|hysteria2|hy2|ss)://([^@/\s?#"\x27<>]+)@'
+    secretGroup: 1
+    flags: i
+    source: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/common/convert/converter.go
+  - id: proxy-share-encoded-vmess
+    pattern: '(?<![A-Za-z0-9+.-])vmess://([A-Za-z0-9_+/-]{12,}={0,2})(?=[?#\s"\x27<>,;\x29\x5d\x7d]|$)'
+    secretGroup: 1
+    flags: i
+    source: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/common/convert/converter.go
   - id: cloudflare-user-api-token
     pattern: "\\b(cfut_[A-Za-z0-9_-]{40,})\\b"
     secretGroup: 1
@@ -1131,6 +1148,18 @@ notSecret:
 
   # Formats statistical detection must skip.
   formats:
+    - id: dsh-session-id
+      pattern: '(?:(?<=-)|(?<![A-Za-z0-9_+./-]))session-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
+    - id: dsh-compact-session-id
+      pattern: '(?<![A-Za-z0-9_+./-])session-[0-9a-fA-F]{32}(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
+    - id: dsh-goal-id
+      pattern: '(?<![A-Za-z0-9_+./-])goal-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
+    - id: dsh-job-id
+      pattern: '(?<![A-Za-z0-9_+./-])(?:bash-(?:[0-9a-fA-F]{16}){1,2}|(?:workflow|pty-send)-[0-9a-fA-F]{16})(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
+    - id: dsh-spill-path
+      pattern: '(?<![A-Za-z0-9_+.-])session-[0-9a-f]{12}/[0-9a-f]{12}-(?:[A-Za-z0-9_.-]|~[0-9A-F]{4})+(?![A-Za-z0-9_+./~-])'
+    - id: dsh-subprocess-spill
+      pattern: '(?<![A-Za-z0-9_+.-])dsh-subprocess-[0-9]+-[0-9]+-[0-9a-f]{12}-(?:stdout|stderr)\.log(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9])'
     - id: git-sha1
       pattern: "\\b[0-9a-fA-F]{40}\\b"
     - id: sha256-digest

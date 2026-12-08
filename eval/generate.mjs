@@ -650,6 +650,72 @@ const sequenceScenarios = [
   },
 ];
 
+// Append after generating the original corpus so new randomness cannot shift existing fixtures.
+for (let i = 0; i < 4; i++) {
+  const version = `${randInt(1, 9)}.${randInt(0, 9)}`;
+  const model = `${pickItem(['gpt', 'gemini', 'deepseek'])}-${version}-${pickItem(['astra', 'hydrogen', 'flash'])}`;
+  const route = `${pickItem(['klaude-openai', 'local-dispatch', 'cloud-router'])}/${model}`;
+  const shell = 'repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"';
+  const emptyDefault = 'if [[ -z "${SOPS_AGE_KEY_FILE:-}" ]]; then';
+  const sources = [
+    `Selected model ${model}`,
+    JSON.stringify({ model: route }),
+    `Session session-${randUuid()}`,
+    JSON.stringify({ jobId: `bash-${randChars(HEX, 32)}` }),
+    shell,
+    emptyDefault,
+    `Assigned helper ${pickItem(['lead/impl-v011', 'root/fix-round3', 'lead/research-review'])}`,
+    `Active session session-${randChars(HEX, 32)}`,
+    `Agent session worker-${randInt(1, 999)}-session-${randUuid()}`,
+    `Active goal goal-${randUuid()}`,
+    `Background job bash-${randChars(HEX, 16)}`,
+    `Workflow job workflow-${randChars(HEX, 16)}`,
+    `Terminal job pty-send-${randChars(HEX, 16)}`,
+    `Spill written to session-${randChars(HEX, 12)}/${randChars(HEX, 12)}-bash~0020output`,
+    `log=dsh-subprocess-${randInt(100, 9999)}-${randInt(1, 99)}-${randChars(HEX, 12)}-stderr.log`,
+  ];
+  for (const [index, text] of sources.entries()) {
+    statisticalNegatives.push({
+      id: `stat-neg-dsh-${i + 1}-${index + 1}`,
+      split: i < 2 ? 'tune' : 'holdout',
+      category: 'dsh-runtime',
+      text,
+    });
+  }
+}
+
+// Keep ordinary UUIDs in log and JSON output, including DSH message identifiers.
+for (let i = 0; i < 8; i++) {
+  const uuid = randUuid();
+  statisticalNegatives.push({
+    id: `stat-neg-bare-uuid-${i + 1}`,
+    split: i < 4 ? 'tune' : 'holdout',
+    category: 'bare-uuid',
+    text: i % 2 === 0 ? `Received message ${uuid}` : JSON.stringify({ messageId: uuid }),
+  });
+}
+
+const uuidContextPositives = [
+  ['https-path', (uuid) => [`https://edge.example.test/sub/${uuid}`, uuid]],
+  ['vless', (uuid) => [`vless://${uuid}@edge.example.test:443#test`, uuid]],
+  ['trojan', (uuid) => [`trojan://${uuid}@edge.example.test:443#test`, uuid]],
+  ['tuic', (uuid) => [`tuic://${uuid}:${randChars(ALNUM, 8)}@edge.example.test:443`, uuid]],
+  ['vmess', (uuid) => {
+    const payload = Buffer.from(JSON.stringify({ v: '2', add: 'edge.example.test', id: uuid })).toString('base64');
+    return [`vmess://${payload}`, payload];
+  }],
+].map(([context, make]) => {
+  const [text, secret] = make(randUuid());
+  return { context, text, secret };
+});
+
+// Probe version-shaped values whose final chunk comes from a random generator.
+const versionedIdentifierPositives = Array.from({ length: 24 }, (_, i) => {
+  const suffix = randChars(i % 2 === 0 ? LOWER : ALNUM, randInt(6, 12));
+  const secret = `cloud-router/worker-delta-${randInt(1, 9)}.${randInt(0, 9)}-${suffix}`;
+  return { secret, text: `Error: rejected entry ${secret}` };
+});
+
 mkdirSync(OUT_DIR, { recursive: true });
 const outPath = join(OUT_DIR, 'dataset.json');
 writeFileSync(
@@ -659,6 +725,8 @@ writeFileSync(
       seed: SEED,
       statisticalPositives,
       statisticalNegatives,
+      versionedIdentifierPositives,
+      uuidContextPositives,
       neutralSamples,
       structuredPositives,
       sequenceScenarios,

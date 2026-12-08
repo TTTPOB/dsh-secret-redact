@@ -198,6 +198,24 @@ if (splitFilter === 'holdout' || splitFilter === 'all') {
   evalStatisticalSplit('holdout');
 }
 
+if (dataset.versionedIdentifierPositives?.length) {
+  const samples = dataset.versionedIdentifierPositives;
+  const covered = samples.filter(({ text, secret }) => {
+    const res = makeRedactor().redact(text);
+    return isCompletelyCovered(text, secret, res.hits, res.text);
+  }).length;
+  console.log(`Version-shaped positive coverage: ${covered}/${samples.length}`);
+}
+
+if (dataset.uuidContextPositives?.length) {
+  const samples = dataset.uuidContextPositives;
+  const covered = samples.filter(({ text, secret }) => {
+    const res = makeRedactor().redact(text);
+    return isCompletelyCovered(text, secret, res.hits, res.text);
+  }).length;
+  console.log(`UUID context positive coverage: ${covered}/${samples.length}`);
+}
+
 // Neutral hash / UUID samples
 console.log('\n=== Neutral Hash / UUID Samples (not scored) ===');
 for (const n of dataset.neutralSamples) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
 import type { FormatRule, RuleFile } from '../../src/contracts.ts';
 import { createMemoryVault, createRedactor } from '../../src/engine/index.ts';
@@ -78,7 +78,7 @@ describe('Candidate Splitting, Format Validation, Interval Merge & Propagation',
     assert.ok(res.text.includes('/home/dev/workspace/src/engine/redact.ts'));
   });
 
-  it('skips git SHA1, sha256:, npm sha512 integrity, media data URIs, and non-ASCII text while masking UUIDs', () => {
+  it('skips git SHA1, sha256:, npm sha512 integrity, media data URIs, and non-ASCII text and preserves an ordinary UUID', () => {
     const vault = createMemoryVault(Buffer.alloc(32, 10));
     const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
 
@@ -105,8 +105,7 @@ describe('Candidate Splitting, Format Validation, Interval Merge & Propagation',
     assert.ok(res.text.includes(integrity));
     assert.ok(res.text.includes(media));
     assert.ok(res.text.includes('中文说明文本不应该触发统计检测'));
-    assert.ok(!res.text.includes(uuid));
-    assert.ok(res.hits.some((h) => h.ruleId === 'statistical:uuid'));
+    assert.ok(res.text.includes(uuid));
     assert.ok(!res.text.includes(rand64));
   });
 
@@ -260,7 +259,7 @@ describe('Candidate Splitting, Format Validation, Interval Merge & Propagation',
     assert.equal(res.hits.length, 0);
   });
 
-  it('masks bounded UUIDs in paths and URLs, IPv6 URL authorities, unclosed quotes, and full known-value spans on partial overlap', () => {
+  it('masks UUIDs in URLs and propagates them to paths, handles IPv6 URL authorities, unclosed quotes, and full known-value spans on partial overlap', () => {
     const vault = createMemoryVault(Buffer.alloc(32, 16));
     const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
 
@@ -395,18 +394,162 @@ for (const encoding of ['JSON escape', 'YAML fold', 'quoted RHS'] as const) {
   });
 }
 
-it('masks complete sensitive shell expansions with default values but preserves a pure reference', () => {
+it('masks only the fallback of a sensitive shell assignment', () => {
   const ref = '${VAR}';
   const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
   assert.equal(redactor.redact(`password=${ref}`).text, `password=${ref}`);
   for (const op of [':-', ':=']) {
-    const fallback = randomBytes(2).toString('hex');
+    const fallback = randomBytes(2).toString('hex') + ';' + randomBytes(1).toString('hex');
     const source = `password=\${VAR${op}${fallback}}`;
     const result = redactor.redact(source);
     assert.ok(!result.text.includes(fallback));
-    assert.ok(!result.text.includes('VAR'), 'replace the entire expansion');
+    assert.ok(result.text.startsWith(`password=\${VAR${op}`));
+    assert.ok(result.text.endsWith('}'));
+    assert.deepEqual(result.hits.map(({ start, end }) => source.slice(start, end)), [fallback]);
     assert.equal(redactor.restore(result.text).value, source);
   }
+});
+
+it('preserves versioned model names and routes in logs and structured values', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  for (const name of ['lead/impl-v011', 'root/fix-round3', 'lead/research-review']) {
+    const source = `Assigned helper ${name}`;
+    assert.equal(redactor.redact(source).text, source);
+  }
+  for (const model of ['gpt-6.2-astra', 'claude-opus-5-5', 'gemini-4-hydrogen', 'deepseek-v4.1-flash']) {
+    const route = `klaude-openai/${model}`;
+    for (const source of [`Selected model ${model}`, `route=${route}`, JSON.stringify({ model: route })]) {
+      assert.equal(redactor.redact(source).text, source);
+    }
+  }
+});
+
+it('keeps GitHub commit references without skipping hexadecimal values elsewhere', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const shortSha = randomBytes(20).toString('hex').slice(0, -1);
+  const url = `https://github.com/MetaCubeX/mihomo/blob/${shortSha}/config/config.go#L414`;
+  assert.equal(redactor.redact(url).text, url);
+  assert.ok(!redactor.redact(`https://edge.example.test/blob/${shortSha}/config`).text.includes(shortSha));
+});
+
+it('masks UUIDs in URL path, userinfo and credential query parameters', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  for (const makeUrl of [
+    (uuid: string) => `https://edge.example.test/sub/${uuid}`,
+    (uuid: string) => `https://user:${uuid}@edge.example.test/`,
+    (uuid: string) => `https://edge.example.test/feed?token=${uuid}`,
+  ]) {
+    const uuid = randomUUID();
+    const source = makeUrl(uuid);
+    const result = redactor.redact(source);
+    assert.ok(!result.text.includes(uuid));
+    assert.equal(redactor.restore(result.text).value, source);
+  }
+});
+
+it('masks a version-shaped credential with a nonlexical chunk', () => {
+  const suffix = randomBytes(12).toString('hex').replace(/[0-9]/g, (n) => 'qzxjvwkbfh'[Number(n)]);
+  const secret = `cloud-router/worker-delta-5.1-${suffix}`;
+  const source = `Error: rejected entry ${secret}`;
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const result = redactor.redact(source);
+  assert.deepEqual(result.hits.map(({ start, end }) => source.slice(start, end)), [secret]);
+  assert.equal(redactor.restore(result.text).value, source);
+});
+
+it('preserves indexed shell references and empty defaults in snippets', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  for (const source of [
+    'repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"',
+    'if [[ -z "${SOPS_AGE_KEY_FILE:-}" ]]; then',
+    'password="${SOPS_AGE_KEY_FILE:-}"',
+  ]) {
+    assert.equal(redactor.redact(source).text, source);
+  }
+});
+
+it('scores a random shell fallback without treating expansion syntax as secret', () => {
+  const fallback = randomBytes(32).toString('hex');
+  const reference = '${SOPS_AGE_KEY_FILE:-' + fallback + '}';
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  for (const source of [`echo "${reference}"`, JSON.stringify({ arg: reference })]) {
+    const result = redactor.redact(source);
+    assert.deepEqual(result.hits.map(({ start, end }) => source.slice(start, end)), [fallback]);
+    assert.equal(redactor.restore(result.text).value, source);
+  }
+  const result = redactor.redactResult({ texts: [], values: [{ arg: reference }] });
+  const { arg } = result.parts.values[0] as { arg: string };
+  assert.ok(!arg.includes(fallback));
+  assert.ok(arg.startsWith('${SOPS_AGE_KEY_FILE:-') && arg.endsWith('}'));
+  assert.equal(redactor.restore(arg).value, reference);
+});
+
+it('contains short learned values to their session and ignores learned common words', () => {
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
+  const short = 'p_' + randomBytes(2).toString('hex');
+  const a = { sessionId: 'alpha' };
+  const b = { sessionId: 'beta' };
+  const learn = JSON.stringify({ password: short, apiKey: 'changeme', secretKey: 'mode' });
+  const first = redactor.redact(learn, a);
+  assert.deepEqual(first.hits.map(({ start, end }) => learn.slice(start, end)), [short, 'changeme', 'mode']);
+  const version = 'v2.9.3';
+  const versionField = JSON.stringify({ password: version });
+  assert.notEqual(redactor.redact(versionField, a).text, versionField);
+  const words = `switch mode, then changeme to ${version}`;
+  assert.equal(redactor.redact(words, a).text, words);
+  assert.equal(redactor.redact(words, b).text, words);
+  const echo = `cached ${short}`;
+  assert.equal(redactor.redact(echo, b).text, echo);
+  const known = redactor.redact(echo, a);
+  assert.ok(!known.text.includes(short));
+  assert.equal(redactor.restore(known.text).value, echo);
+});
+
+it('propagates a strong global vault entry but not handles or placeholders', () => {
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
+  const secret = randomBytes(32).toString('hex');
+  const id = vault.put(secret);
+  const original = redactor.redact(secret).text;
+  const prefix = original.slice(0, -(id.length + 1));
+  const markers = [prefix, original, '<API_KEY>', '<UPPER_SNAKE_CASE>', '${API_KEY}', '{{ var }}'];
+  const contaminated = 'Sample mode ' + markers.join(' ');
+  for (const marker of [...markers, 'mode', contaminated]) vault.put(marker);
+
+  for (const sessionId of ['alpha', 'beta']) {
+    const value = `/var/cache/${secret}/output.log`;
+    const result = redactor.redact(value, { sessionId });
+    assert.deepEqual(result.hits.map(({ layer }) => layer), ['known']);
+    assert.equal(redactor.restore(result.text).value, value);
+    assert.equal(redactor.redact(contaminated, { sessionId }).text, contaminated);
+  }
+});
+
+it('does not store an already-visible handle or bare handle prefix as a field value', () => {
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
+  const secret = randomBytes(32).toString('hex');
+  const handle = redactor.redact(secret).text;
+  const prefix = handle.slice(0, -(vault.put(secret).length + 1));
+  const source = JSON.stringify({ password: handle, secret_key: prefix });
+  assert.equal(redactor.redact(source).text, source);
+  assert.deepEqual([...vault.values()], [secret]);
+});
+
+it('preserves an existing handle while redacting the rest of a whole-file result', () => {
+  const rules = baseRules();
+  const filePath = '/tmp/test-cookie.key';
+  rules.software.push({ id: 'test-cookie', sources: [], paths: [], wholeFiles: [filePath] });
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules, formats: [], vault });
+  const older = randomBytes(32).toString('hex');
+  const handle = redactor.redact(older).text;
+  const newer = randomBytes(2).toString('hex');
+  const source = `${handle}\n${newer}`;
+  const result = redactor.redact(source, { filePath });
+  assert.ok(result.text.startsWith(`${handle}\n`));
+  assert.deepEqual([...vault.values()], [older, newer]);
 });
 
 it('projects a JSON clone without losing an own __proto__ property', () => {

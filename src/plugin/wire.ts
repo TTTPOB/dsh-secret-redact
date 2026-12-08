@@ -54,9 +54,11 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
     return decision;
   });
 
-  // Restore complete handles into a detached copy of bash/edit arguments at execution time,
-  // keeping frozen exec.arguments, session logs, and approval payloads in handle form.
+  // Only the registered tool body sees restored values, not the frozen execution context.
   ctx.on('tools/execute', async (exec, next): Promise<ToolExecutionResult> => {
+    // Executor-owned transports such as run_code are not registry tool bodies.
+    const tool = ctx.tools.executable(exec.name, exec.agent, exec.toolSet);
+    if (tool === undefined) return next();
     const prep = prepareRestoredExecution(redactor, exec);
     if (prep.kind === 'passthrough') return next();
     if (prep.kind === 'invalid') {
@@ -66,9 +68,6 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
         error: { message: prep.reason },
       };
     }
-
-    const tool = ctx.tools.executable(exec.name, exec.agent, exec.toolSet);
-    if (tool === undefined) return next();
 
     if (exec.signal.aborted) {
       return abortedResult(true);
@@ -100,13 +99,14 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
     return redactPostExecute(redactor, exec, result, downstream, deferredMessageIds);
   });
 
-  // Redact background job notices, subagent settlements, agent relays, and deferred contexts
-  // right before they are committed to the session log and next model request.
+  // The entered messages are new inbox inputs, not the already-persisted history.
   ctx.inject(['agents'], (agentCtx) => {
-    agentCtx.on('agent/pre-step', async (_payload, next) => {
+    agentCtx.on('agent/pre-step', async ({ agent }, next) => {
       const decision = await next();
       if (decision.kind !== 'enter') return decision;
-      const messages = redactPreStepMessages(redactor, decision.messages, deferredMessageIds);
+      const messages = redactPreStepMessages(
+        redactor, decision.messages, deferredMessageIds, agent.session.header.parentSession !== undefined, agent.id,
+      );
       if (messages === decision.messages) return decision;
       return { ...decision, messages };
     }, { prepend: true });

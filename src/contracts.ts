@@ -104,6 +104,8 @@ export interface Hit {
 export interface RedactOptions {
   /** Absolute path of the file the text came from, when known (e.g. the read tool); enables wholeFiles rules. */
   filePath?: string
+  /** Context for nonpersistent learned values. Omit to use this redactor instance's default session. */
+  sessionId?: string
 }
 
 export interface RedactResult {

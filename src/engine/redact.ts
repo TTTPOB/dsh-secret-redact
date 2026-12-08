@@ -20,11 +20,12 @@ import {
   collectPlaceholderSpans,
   collectSkipSpans,
   evaluateStatisticalCandidate,
+  getCl100kTokenCount,
   isCoveredByAnySpan,
   overlapsAnySpan,
+  scanParameterExpansions,
   scanUnstructuredCandidates,
   scanUrls,
-  scanUuids,
 } from './statistical.ts';
 import type { Span } from './statistical.ts';
 import { parseStructuredDocuments } from './structured.ts';
@@ -38,7 +39,9 @@ const DEFAULT_STATISTICAL: StatisticalOptions = {
 
 const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
 const UPPER_ENV_RE = /^[A-Z][A-Z0-9_]*$/;
-const MIN_PROPAGATE_LEN = 4;
+const MIN_SESSION_PROPAGATE_LEN = 4;
+const MIN_GLOBAL_PROPAGATE_LEN = 8;
+const HANDLE_PREFIX = '[::redaction__';
 
 const LAYER_PRIORITY: Record<DetectionLayer, number> = {
   field: 4,
@@ -269,6 +272,16 @@ function scanTextAssignments(
           val = text.slice(valStart, valEnd);
         }
       }
+      if (text.startsWith('${', valStart)) {
+        const expansion = scanParameterExpansions(text.slice(valStart))[0];
+        if (expansion?.start === 0) {
+          const end = valStart + expansion.end;
+          if (end === text.length || /[\s;),\]]/.test(text[end])) {
+            valEnd = end;
+            val = text.slice(valStart, valEnd);
+          }
+        }
+      }
       if (valEnd === valStart) {
         let i = valStart;
         while (i < text.length && !/[\s]/.test(text[i])) {
@@ -445,10 +458,67 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     if (h.start >= h.end) return false;
     const trimmed = h.value.trim();
     if (trimmed.length === 0) return false;
-    if (HANDLE_EXACT_RE.test(trimmed)) return false;
+    if (trimmed === HANDLE_PREFIX || HANDLE_EXACT_RE.test(trimmed)) return false;
     if (PLACEHOLDER_RE.test(trimmed)) return false;
     if (overlapsAnySpan(h.start, h.end, handleSpans)) return false;
     return true;
+  }
+
+  function createHitCollector(text: string, handleSpans: Span[]) {
+    const rawHits: InternalHit[] = [];
+    const expansions = scanParameterExpansions(text);
+    const emit = (h: InternalHit) => {
+      if (isEligibleHit(h, handleSpans)) rawHits.push(h);
+    };
+    const tryStatistical = (start: number, end: number) => {
+      const value = text.slice(start, end);
+      const result = evaluateStatisticalCandidate(value, {
+        isAssignmentRhs: true,
+        statsOpts,
+        notSecretFormats: compiledRules.notSecretFormats,
+      });
+      if (result) emit({ start, end, value, layer: 'statistical', ruleId: result.ruleId });
+    };
+    const addHit = (h: InternalHit) => {
+      if (h.layer === 'field') {
+        const expansion = expansions.find((s) => s.start >= h.start && s.end <= h.end &&
+          text.slice(h.start, s.start).trim() === '' && text.slice(s.end, h.end).trim() === '');
+        if (expansion) {
+          if (expansion.fallback) {
+            const { start, end } = expansion.fallback;
+            const value = text.slice(start, end);
+            // Keep both projections if the surrounding scalar was decoded by the parser.
+            const decoded = h.propagateValues?.flatMap((decodedValue) => {
+              const [ref] = scanParameterExpansions(decodedValue);
+              return ref?.fallback ? [decodedValue.slice(ref.fallback.start, ref.fallback.end)] : [];
+            });
+            emit({ ...h, start, end, value, propagateValues: decoded });
+          }
+          return;
+        }
+      }
+      if (h.ruleId === 'statistical:bpe-te') {
+        let cursor = h.start;
+        for (const expansion of expansions) {
+          if (cursor >= expansion.end || h.end <= expansion.start) continue;
+          if (cursor < expansion.start) tryStatistical(cursor, expansion.start);
+          cursor = expansion.end;
+        }
+        if (cursor !== h.start) {
+          if (cursor < h.end) tryStatistical(cursor, h.end);
+          return;
+        }
+      }
+      emit(h);
+    };
+    const scanFallbacks = (skipSpans: Span[]) => {
+      for (const { fallback } of expansions) {
+        if (fallback && !overlapsAnySpan(fallback.start, fallback.end, skipSpans)) {
+          tryStatistical(fallback.start, fallback.end);
+        }
+      }
+    };
+    return { rawHits, addHit, scanFallbacks };
   }
 
   function collectDetectionHits(
@@ -457,16 +527,12 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     handleSpans: Span[],
     enclosingScopeLower?: string,
   ): InternalHit[] {
-    const rawHits: InternalHit[] = [];
-
-    const addHit = (h: InternalHit): void => {
-      if (!isEligibleHit(h, handleSpans)) return;
-      rawHits.push(h);
-    };
+    const { rawHits, addHit, scanFallbacks } = createHitCollector(text, handleSpans);
 
     const notSecretSpans = collectSkipSpans(text, compiledRules.notSecretFormats);
     const placeholderSpans = collectPlaceholderSpans(text);
     const skipSpans: Span[] = [...handleSpans, ...notSecretSpans, ...placeholderSpans];
+    scanFallbacks(skipSpans);
 
     // Step 1: Parse structured documents (JSON, INI/TOML, YAML).
     const doc = parseStructuredDocuments(text);
@@ -624,11 +690,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
             statsOpts,
             [],
           );
-          const leafSkip = [
-            ...collectSkipSpans(leaf.value, compiledRules.notSecretFormats),
-            ...collectPlaceholderSpans(leaf.value),
-          ];
-          const uuidHits = scanUuids(leaf.value, leafSkip);
           const fmtHits =
             leaf.offsetMap || leaf.unmappedSource
               ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
@@ -636,13 +697,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
 
           const combinedSubHits: InternalHit[] = [
             ...urlHits.map((uh) => ({
-              start: uh.start,
-              end: uh.end,
-              value: uh.value,
-              layer: uh.layer as DetectionLayer,
-              ruleId: uh.ruleId,
-            })),
-            ...uuidHits.map((uh) => ({
               start: uh.start,
               end: uh.end,
               value: uh.value,
@@ -691,12 +745,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
         }
 
         if (!overlapsAnySpan(leaf.start, leaf.end, skipSpans)) {
-          const leafSkip = [
-            ...collectSkipSpans(leaf.value, compiledRules.notSecretFormats),
-            ...collectPlaceholderSpans(leaf.value),
-          ];
-          const uuidHits =
-            leaf.offsetMap || leaf.unmappedSource ? scanUuids(leaf.value, leafSkip) : [];
           const fmtHits =
             leaf.offsetMap || leaf.unmappedSource
               ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
@@ -720,13 +768,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
                     },
                   ]
                 : []),
-              ...uuidHits.map((uh) => ({
-                start: uh.start,
-                end: uh.end,
-                value: uh.value,
-                layer: uh.layer as DetectionLayer,
-                ruleId: uh.ruleId,
-              })),
               ...fmtHits.map((fh) => ({
                 start: fh.start,
                 end: fh.end,
@@ -758,21 +799,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
                 ruleId: statRes.ruleId,
               });
             } else {
-              for (const uh of uuidHits) {
-                const ms = mapSubOffset(leaf, uh.start);
-                const me = mapSubOffset(leaf, uh.end);
-                if (me > ms) {
-                  const rawSlice = text.slice(ms, me);
-                  addHit({
-                    start: ms,
-                    end: me,
-                    value: rawSlice,
-                    propagateValues: rawSlice !== uh.value ? [uh.value] : undefined,
-                    layer: uh.layer,
-                    ruleId: uh.ruleId,
-                  });
-                }
-              }
               for (const fh of fmtHits) {
                 const ms = mapSubOffset(leaf, fh.start);
                 const me = mapSubOffset(leaf, fh.end);
@@ -823,16 +849,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
       });
     }
 
-    // Step 3.5: Bounded UUID spans anywhere outside skipSpans (media/handles/placeholders).
-    for (const uh of scanUuids(text, skipSpans)) {
-      addHit({
-        start: uh.start,
-        end: uh.end,
-        value: uh.value,
-        layer: uh.layer,
-        ruleId: uh.ruleId,
-      });
-    }
 
     // Step 4: URLs & unstructured statistical candidates outside cleanly parsed complete docs.
     const unstructSkipSpans: Span[] = [...skipSpans, ...completeCovered];
@@ -884,11 +900,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     handleSpans: Span[],
     placeholderSpans: Span[],
   ): InternalHit[] {
-    const rawHits: InternalHit[] = [];
-    const addHit = (h: InternalHit): void => {
-      if (!isEligibleHit(h, handleSpans)) return;
-      rawHits.push(h);
-    };
+    const { rawHits, addHit, scanFallbacks } = createHitCollector(str, handleSpans);
 
     const fieldMatch = matchLeafFieldRule({ path, rawKey, normKey }, compiledRules);
     if (fieldMatch) {
@@ -928,6 +940,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
 
     const notSecretSpans = collectSkipSpans(str, compiledRules.notSecretFormats);
     const skipSpans: Span[] = [...handleSpans, ...notSecretSpans, ...placeholderSpans];
+    scanFallbacks(skipSpans);
 
     const lowerStr = str.toLowerCase();
     for (const fh of scanFormatsWithScope(str, lowerStr, [], enclosingScopeLower)) {
@@ -940,15 +953,6 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
       });
     }
 
-    for (const uh of scanUuids(str, skipSpans)) {
-      addHit({
-        start: uh.start,
-        end: uh.end,
-        value: uh.value,
-        layer: uh.layer,
-        ruleId: uh.ruleId,
-      });
-    }
 
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(str)) {
       const { hits: urlHits } = scanUrls(str, compiledRules, statsOpts, []);
@@ -1092,19 +1096,45 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     return node;
   }
 
-  const propagationOnly = new Set<string>();
+  const sessionValues = new Map<string | undefined, Set<string>>();
+  const globalConfidence = new Map<string, boolean>();
 
-  function addKnownCandidates(hits: InternalHit[], knownSet: Set<string>): void {
-    for (const h of hits) {
-      if (h.value.length >= MIN_PROPAGATE_LEN) {
-        knownSet.add(h.value);
-      }
-      if (h.propagateValues) {
-        for (const pv of h.propagateValues) {
-          if (pv.length >= MIN_PROPAGATE_LEN) {
-            knownSet.add(pv);
-            propagationOnly.add(pv);
-          }
+  function isReservedPropagationValue(value: string): boolean {
+    const trimmed = value.trim();
+    return value.includes(HANDLE_PREFIX) || PLACEHOLDER_RE.test(trimmed) ||
+      /^v?\d{1,3}(?:\.\d{1,3}){1,2}$/.test(trimmed) || collectPlaceholderSpans(value).length !== 0;
+  }
+
+  function isCommonWord(value: string): boolean {
+    if (!/^(?:[A-Z]?[a-z]+|[A-Z]+)$/.test(value)) return false;
+    const lower = value.toLowerCase();
+    const tokens = Math.min(getCl100kTokenCount(lower), getCl100kTokenCount(' ' + lower));
+    return tokens === 1 || lower.length / tokens >= 2.5;
+  }
+
+  function isGlobalCandidate(value: string): boolean {
+    const cached = globalConfidence.get(value);
+    if (cached !== undefined) return cached;
+    const eligible = value.length >= MIN_GLOBAL_PROPAGATE_LEN && !isReservedPropagationValue(value) &&
+      !isCommonWord(value) && (
+        evaluateStatisticalCandidate(value, {
+          isAssignmentRhs: false,
+          statsOpts: { ...statsOpts, minLength: MIN_GLOBAL_PROPAGATE_LEN },
+          notSecretFormats: compiledRules.notSecretFormats,
+        }) !== null ||
+        scanFormatsWithScope(value, value.toLowerCase(), [])
+          .some((h) => h.start === 0 && h.end === value.length)
+      );
+    globalConfidence.set(value, eligible);
+    return eligible;
+  }
+
+  function addSessionCandidates(hits: InternalHit[], learned: Set<string>): void {
+    for (const { value, propagateValues } of hits) {
+      for (const candidate of [value, ...(propagateValues ?? [])]) {
+        if (candidate.length >= MIN_SESSION_PROPAGATE_LEN &&
+          !isReservedPropagationValue(candidate) && !isCommonWord(candidate)) {
+          learned.add(candidate);
         }
       }
     }
@@ -1179,28 +1209,40 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     const allHits: Hit[] = [];
     let outTexts: string[] | undefined;
 
+    const sessionId = redactOptions?.sessionId;
+    const learned = sessionValues.get(sessionId) ?? new Set<string>();
+    const rememberSession = () => {
+      if (learned.size > 0) sessionValues.set(sessionId, learned);
+    };
+
     // Whole-file rule applies to text parts when filePath matches.
     if (redactOptions?.filePath) {
       for (const wf of compiledRules.wholeFiles) {
         if (wf.match(redactOptions.filePath)) {
-          outTexts = parts.texts.map((t) => {
-            if (t.length === 0) return t;
-            const [s, e] = findTrimmedBounds(t);
-            if (e > s) {
-              const val = t.slice(s, e);
-              if (!HANDLE_EXACT_RE.test(val) && !PLACEHOLDER_RE.test(val)) {
-                const id = vault.put(val);
-                allHits.push({
-                  start: s,
-                  end: e,
-                  layer: 'field',
-                  ruleId: `software:${wf.softwareId}:wholeFile`,
-                });
-                return `${t.slice(0, s)}[::redaction__${id}]${t.slice(e)}`;
-              }
+          outTexts = parts.texts.map((text) => {
+            const handleSpans = collectExistingHandleSpans(text);
+            const hits: InternalHit[] = [];
+            const addSpan = (start: number, end: number) => {
+              const [lead, tail] = findTrimmedBounds(text.slice(start, end));
+              const hit: InternalHit = {
+                start: start + lead,
+                end: start + tail,
+                value: text.slice(start + lead, start + tail),
+                layer: 'field',
+                ruleId: `software:${wf.softwareId}:wholeFile`,
+              };
+              if (isEligibleHit(hit, handleSpans)) hits.push(hit);
+            };
+            let cursor = 0;
+            for (const handle of handleSpans) {
+              addSpan(cursor, handle.start);
+              cursor = handle.end;
             }
-            return t;
+            addSpan(cursor, text.length);
+            addSessionCandidates(hits, learned);
+            return projectTextHits(text, hits, allHits);
           });
+          rememberSession();
           break;
         }
       }
@@ -1235,17 +1277,14 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
       valueLeafRanges.push({ startIdx, endIdx: valueLeafTargets.length });
     }
 
-    // Gather known secrets from both Pass 1 hits and existing vault entries.
-    const knownSet = new Set(propagationOnly);
-    for (const tt of textTargets) addKnownCandidates(tt.hits, knownSet);
-    for (const lt of valueLeafTargets) {
-      addKnownCandidates(lt.hits, knownSet);
-      if (lt.nonString && lt.hits.length > 0) knownSet.add(lt.text);
-    }
+    // Short, contextual values are learned only within the session that detected them.
+    for (const tt of textTargets) addSessionCandidates(tt.hits, learned);
+    for (const lt of valueLeafTargets) addSessionCandidates(lt.hits, learned);
+    rememberSession();
+
+    const knownSet = new Set(learned);
     for (const v of vault.values()) {
-      if (v.length >= MIN_PROPAGATE_LEN) {
-        knownSet.add(v);
-      }
+      if (isGlobalCandidate(v)) knownSet.add(v);
     }
 
     // Pass 2: Known-value propagation and replacement projection across every part.

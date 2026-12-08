@@ -6,13 +6,9 @@ import {
   type ToolExecution,
   type ToolExecutionResult,
 } from '@deepseek-ai/dsh-tools';
-import { HANDLE_PATTERN, type Redactor } from '../contracts.ts';
+import { HANDLE_PATTERN, type JsonValue, type Redactor } from '../contracts.ts';
 
 const HANDLE_TEST = new RegExp(HANDLE_PATTERN.source);
-
-export function containsHandle(text: string): boolean {
-  return HANDLE_TEST.test(text);
-}
 
 function countHandles(text: string): Map<string, number> {
   const counts = new Map<string, number>();
@@ -23,94 +19,57 @@ function countHandles(text: string): Map<string, number> {
   return counts;
 }
 
-function unknownHandleReason(toolName: string, field: string, unresolved: readonly string[]): string {
-  return `Cannot execute ${toolName}: unknown redaction handle(s) in ${field} (${unresolved.join(', ')}). Copy the complete handle from tool output or ask the user.`;
-}
-
-function editNewHandleReason(disallowed: readonly string[]): string {
-  return `Cannot execute edit: new_string introduces or duplicates redaction handle(s) not preserved from old_string (${disallowed.join(', ')}). Only handles present in old_string may be kept in new_string.`;
-}
-
 const SHELL_UNSAFE_REASON =
   'Cannot restore credential handle into bash command: the original value contains shell-special characters. Pass it via an environment variable or ask the user instead.';
 
 export type RestorePreparation =
   | { kind: 'passthrough' }
   | { kind: 'invalid'; reason: string }
-  | { kind: 'restored'; args: Record<string, unknown> };
+  | { kind: 'restored'; args: JsonValue };
 
-/**
- * Validate and prepare a detached copy of `exec.arguments` with complete handles
- * restored for `bash` (`command`) and `edit` (`old_string`, `new_string`), leaving
- * `exec.arguments` itself untouched in handle form.
- * Used by both `tools/pre-execute` (denial check) and `tools/execute` (restoration).
- */
+/** Validate and restore string leaves in a copy without changing the frozen pipeline arguments. */
 export function prepareRestoredExecution(redactor: Redactor, exec: ToolExecution): RestorePreparation {
-  const args = exec.arguments as Record<string, unknown> | undefined;
-  if (!args || typeof args !== 'object') return { kind: 'passthrough' };
+  // The pipeline snapshots the arguments as lossless JSON before invoking either hook.
+  const args = exec.arguments as JsonValue;
+  let changed = false;
+  let reason: string | undefined;
 
-  if (exec.name === 'bash') {
-    const command = args['command'];
-    if (typeof command !== 'string' || !containsHandle(command)) {
-      return { kind: 'passthrough' };
-    }
-    const res = redactor.restore(command);
-    if (res.unresolved.length > 0) {
-      return { kind: 'invalid', reason: unknownHandleReason('bash', 'command', res.unresolved) };
-    }
-    if (res.shellUnsafe.length > 0) {
-      return { kind: 'invalid', reason: SHELL_UNSAFE_REASON };
-    }
-    return { kind: 'restored', args: { ...args, command: res.value } };
-  }
-
-  if (exec.name === 'edit') {
-    const oldString = args['old_string'];
-    const newString = args['new_string'];
-    const hasOld = typeof oldString === 'string' && containsHandle(oldString);
-    const hasNew = typeof newString === 'string' && containsHandle(newString);
-    if (!hasOld && !hasNew) return { kind: 'passthrough' };
-
-    let nextOld = oldString;
-    let nextNew = newString;
-    if (hasOld) {
-      const res = redactor.restore(oldString);
-      if (res.unresolved.length > 0) {
-        return { kind: 'invalid', reason: unknownHandleReason('edit', 'old_string', res.unresolved) };
+  function restore(value: JsonValue, topLevelField?: string): JsonValue {
+    if (reason !== undefined) return value;
+    if (typeof value === 'string') {
+      if (!HANDLE_TEST.test(value)) return value;
+      const result = redactor.restore(value);
+      if (result.unresolved.length > 0) {
+        reason = `Cannot execute ${exec.name}: unknown redaction handle(s) (${result.unresolved.join(', ')}). Copy the complete handle from tool output or ask the user.`;
+        return value;
       }
-      nextOld = res.value;
-    }
-
-    if (hasNew) {
-      const oldCounts = typeof oldString === 'string' ? countHandles(oldString) : new Map<string, number>();
-      const newCounts = countHandles(newString);
-      const disallowed: string[] = [];
-      for (const [handle, count] of newCounts) {
-        if (count > (oldCounts.get(handle) ?? 0)) {
-          disallowed.push(handle);
+      if (exec.name === 'bash' && topLevelField === 'command' && result.shellUnsafe.length > 0) {
+        reason = SHELL_UNSAFE_REASON;
+        return value;
+      }
+      if (exec.name === 'edit' && topLevelField === 'new_string') {
+        const { old_string: oldString } = args as Record<string, JsonValue>;
+        const oldCounts = countHandles(typeof oldString === 'string' ? oldString : '');
+        const disallowed = [...countHandles(value)].filter(([handle, count]) => count > (oldCounts.get(handle) ?? 0));
+        if (disallowed.length > 0) {
+          reason = `Cannot execute edit: new_string introduces or duplicates redaction handle(s) not preserved from old_string (${disallowed.map(([handle]) => handle).join(', ')}). Only handles present in old_string may be kept in new_string.`;
+          return value;
         }
       }
-      if (disallowed.length > 0) {
-        return { kind: 'invalid', reason: editNewHandleReason(disallowed) };
-      }
-      const res = redactor.restore(newString);
-      if (res.unresolved.length > 0) {
-        return { kind: 'invalid', reason: unknownHandleReason('edit', 'new_string', res.unresolved) };
-      }
-      nextNew = res.value;
+      changed = true;
+      return result.value;
     }
-
-    return {
-      kind: 'restored',
-      args: {
-        ...args,
-        ...(hasOld ? { old_string: nextOld } : {}),
-        ...(hasNew ? { new_string: nextNew } : {}),
-      },
-    };
+    if (Array.isArray(value)) return value.map(item => restore(item));
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, restore(child, value === args ? key : undefined)]));
+    }
+    return value;
   }
 
-  return { kind: 'passthrough' };
+  const restored = restore(args);
+  if (reason !== undefined) return { kind: 'invalid', reason };
+  if (!changed) return { kind: 'passthrough' };
+  return { kind: 'restored', args: restored };
 }
 
 export function abortedResult(beforeDispatch: boolean): ToolExecutionResult {

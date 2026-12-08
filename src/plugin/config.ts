@@ -33,10 +33,10 @@ export const Config: Schema<PluginConfig> = Schema.object({
 /** Verbatim system prompt section injected when the plugin is enabled. */
 export const CREDENTIAL_REDACTION_PROMPT_SECTION = `# Credential redaction
 
-Tool output passes through a credential redactor before you see it. Values that look like credentials are replaced with handles of the form \`[::redaction__<hex id>]\`. The same value always gets the same handle, so two identical handles refer to the same value.
+Tool output and agent messages pass through a credential redactor before you see them. Values that look like credentials are replaced with handles of the form \`[::redaction__<hex id>]\`. The same value always gets the same handle, so two identical handles refer to the same value.
 
-- Use a handle wherever you need its value. In bash commands and in the edit tool's old_string and new_string, complete handles are replaced with the original value right before execution. Copy the whole handle; a truncated or altered handle cannot be restored.
-- A command is rejected when it contains an unknown handle or a value with shell-special characters. Tell the user if that blocks the task.
+- Use a handle wherever you need its value. Complete handles in any tool's string arguments are replaced with the original values right before the tool executes, including tool calls inside run_code. In run_code, pass handles as tool arguments; do not expect handles in the program itself to be replaced. Copy the whole handle; a truncated or altered handle cannot be restored.
+- A tool call is rejected if its arguments contain an unknown handle. A bash command is also rejected if restoring a handle would insert shell-special characters. Tell the user if that blocks the task.
 - Do not try to recover a redacted value. Do not decode, encode, split, reverse, hash, or transform it, and do not print it through another tool or format. If a task needs the plaintext, ask the user.
 - Redaction is best-effort and can miss credentials. Do not print whole configuration or credential files; extract only the fields you need (for example with jq), and keep error output from echoing file contents.
 - When you write a placeholder for a credential, use \`<UPPER_SNAKE_CASE>\` (for example \`<API_KEY>\`) or a variable reference such as \`\${API_KEY}\`; other placeholder text may be redacted.`;

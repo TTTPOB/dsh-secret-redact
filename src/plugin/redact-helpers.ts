@@ -13,13 +13,11 @@ export const REDACTED_ERROR_CONTENT =
 export const REDACTED_MESSAGE_CONTENT =
   'Credential redactor failed internally; message content withheld to prevent credential exposure.';
 
-const REDACTED_PRE_STEP_SOURCE_KINDS = new Set<string>([
-  'tool-jobs',
-  'subagent-settled',
-  'agent-message',
-  'team-message',
-  'ptc-mode',
-  'webhook',
+// These Harness-authored messages are configuration, not tool or agent output.
+const HARNESS_CONTEXT_SOURCE_KINDS = new Set<string>([
+  'agent-instructions',
+  'skill-catalog',
+  'runtime-context',
 ]);
 
 interface ReadLine {
@@ -125,13 +123,18 @@ type ReadRedactOutcome =
   | { ok: true; changed: false; projected: ReturnType<typeof projectTextBlocks> }
   | { ok: true; changed: true; content: ContentBlock[]; value: JsonValue };
 
-function redactReadResult(redactor: Redactor, outcome: ReadOutcome, ptcContent: ContentBlock[]): ReadRedactOutcome {
+function redactReadResult(
+  redactor: Redactor,
+  outcome: ReadOutcome,
+  ptcContent: ContentBlock[],
+  sessionId: string | undefined,
+): ReadRedactOutcome {
   const joined = outcome.lines.map(line => line.text).join('\n');
   // Whole-file matching applies only to the file body, not the rendered envelope.
   const res = safeRedactResult(redactor, {
     texts: [joined],
     values: [outcome.path, ...extractTextBlocks(ptcContent)],
-  }, { filePath: outcome.path });
+  }, { filePath: outcome.path, sessionId });
   if (!res.ok) return { ok: false };
   const redactedText = res.result.parts.texts[0]!;
   const path = res.result.parts.values[0] as string;
@@ -204,11 +207,12 @@ export function redactPostExecute(
   recordDeferredMessages(deferredMessageIds, result.additionalContexts);
   recordDeferredMessages(deferredMessageIds, downstream.additionalContexts);
   const extraContexts = downstream.additionalContexts;
+  const sessionId = exec.agent?.id;
 
   if (downstream.kind === 'block') {
     const texts = extractTextBlocks(downstream.feedback);
     if (texts.length === 0) return downstream;
-    const res = safeRedactResult(redactor, { texts, values: [] });
+    const res = safeRedactResult(redactor, { texts, values: [] }, { sessionId });
     if (!res.ok) return withheldBlock(extraContexts);
     const projected = projectTextBlocks(downstream.feedback, res.result.parts.texts);
     if (!projected.changed) return downstream;
@@ -219,7 +223,7 @@ export function redactPostExecute(
     const targetBlocks = downstream.content ?? result.content;
     const blockTexts = extractTextBlocks(targetBlocks);
     const errMsg = result.error.message;
-    const res = safeRedactResult(redactor, { texts: [...blockTexts, errMsg], values: [] });
+    const res = safeRedactResult(redactor, { texts: [...blockTexts, errMsg], values: [] }, { sessionId });
     if (!res.ok) return withheldBlock(extraContexts);
 
     const nextBlockTexts = res.result.parts.texts.slice(0, blockTexts.length);
@@ -244,7 +248,7 @@ export function redactPostExecute(
   const targetContent = downstream.content ?? result.content;
   const replaceValue = isPtcInner || downstream.value !== undefined;
   if (exec.name === 'read' && (replaceValue || downstream.content === undefined) && isReadOutcome(targetValue)) {
-    const readRes = redactReadResult(redactor, targetValue, isPtcInner ? targetContent : []);
+    const readRes = redactReadResult(redactor, targetValue, isPtcInner ? targetContent : [], sessionId);
     if (!readRes.ok) return withheldBlock(extraContexts);
     if (!readRes.changed) {
       return readRes.projected.changed
@@ -266,7 +270,7 @@ export function redactPostExecute(
   const res = safeRedactResult(
     redactor,
     { texts: contentTexts, values },
-    filePath !== undefined ? { filePath } : undefined,
+    { sessionId, filePath },
   );
   if (!res.ok) return withheldBlock(extraContexts);
 
@@ -288,64 +292,46 @@ export function redactPostExecute(
   return withDownstreamContexts({ kind: 'accept', content: projected.content }, extraContexts);
 }
 
-export function shouldRedactMessage(message: UserMessage, deferredMessageIds: Set<string>): boolean {
-  if (deferredMessageIds.has(message.id)) return true;
-  return REDACTED_PRE_STEP_SOURCE_KINDS.has(message.source.kind);
-}
-
-/**
- * Redact model-bound messages in `agent/pre-step` (background job notices,
- * subagent settlement notices, agent-message relays, and deferred contexts).
- */
+/** Redact new input before AgentLoop appends it to the model-visible history. */
 export function redactPreStepMessages(
   redactor: Redactor,
-  messages: readonly UserMessage[],
+  messages: UserMessage[],
   deferredMessageIds: Set<string>,
+  isChildSession: boolean,
+  sessionId: string,
 ): UserMessage[] {
   let anyChanged = false;
   const out = messages.map((msg): UserMessage => {
-    if (!shouldRedactMessage(msg, deferredMessageIds)) return msg;
-    deferredMessageIds.delete(msg.id);
+    const { source } = msg;
+    const deferred = deferredMessageIds.delete(msg.id);
+    if (HARNESS_CONTEXT_SOURCE_KINDS.has(source.kind)) return msg;
+    // The Harness marks local subagents' delegated initial prompts as user input.
+    if (source.kind === 'user' && !isChildSession && !deferred) return msg;
 
     const contentTexts = extractTextBlocks(msg.content);
-    const rawSource = msg.source as unknown as { kind: string; summary?: unknown };
-    const hasSummary = rawSource.kind === 'subagent-settled' && typeof rawSource.summary === 'string';
-    const texts = hasSummary ? [...contentTexts, rawSource.summary as string] : contentTexts;
+    const summary = 'summary' in source && typeof source.summary === 'string' ? source.summary : undefined;
+    const texts = summary === undefined ? contentTexts : [...contentTexts, summary];
     if (texts.length === 0) return msg;
 
-    const res = safeRedactResult(redactor, { texts, values: [] });
+    const res = safeRedactResult(redactor, { texts, values: [] }, { sessionId });
     if (!res.ok) {
       anyChanged = true;
+      const nextSource = summary === undefined ? source : { ...source, summary: REDACTED_MESSAGE_CONTENT };
       return {
         ...msg,
         content: [{ type: 'text', text: REDACTED_MESSAGE_CONTENT }],
-        ...(hasSummary
-          ? { source: { ...rawSource, summary: REDACTED_MESSAGE_CONTENT } as unknown as UserMessage['source'] }
-          : {}),
+        source: nextSource,
       };
     }
 
-    const nextContentTexts = res.result.parts.texts.slice(0, contentTexts.length);
-    const projected = projectTextBlocks(msg.content, nextContentTexts);
+    const projected = projectTextBlocks(msg.content, res.result.parts.texts);
+    const nextSummary = summary === undefined ? undefined : res.result.parts.texts[contentTexts.length];
+    if (!projected.changed && nextSummary === summary) return msg;
 
-    let nextSource = msg.source;
-    let sourceChanged = false;
-    if (hasSummary) {
-      const nextSummary = res.result.parts.texts[contentTexts.length]!;
-      if (nextSummary !== rawSource.summary) {
-        sourceChanged = true;
-        nextSource = { ...rawSource, summary: nextSummary } as unknown as UserMessage['source'];
-      }
-    }
-
-    if (!projected.changed && !sourceChanged) return msg;
     anyChanged = true;
-    return {
-      ...msg,
-      content: projected.content,
-      source: nextSource,
-    };
+    const nextSource = nextSummary === undefined || nextSummary === summary ? source : { ...source, summary: nextSummary };
+    return { ...msg, content: projected.content, source: nextSource };
   });
 
-  return anyChanged ? out : (messages as UserMessage[]);
+  return anyChanged ? out : messages;
 }

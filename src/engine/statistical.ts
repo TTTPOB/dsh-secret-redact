@@ -37,8 +37,6 @@ export interface Span {
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const UUID_SPAN_RE =
-  /(?<![0-9a-zA-Z])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-zA-Z])/gi;
 const GIT_SHA1_RE = /^[0-9a-f]{40}$/i;
 const SHA256_DIGEST_RE = /^@?sha256:[0-9a-f]{64}$/i;
 const SHA512_INTEGRITY_RE = /^sha512-[A-Za-z0-9+/]+=*$/i;
@@ -154,24 +152,24 @@ export function collectPlaceholderSpans(text: string): Span[] {
   return spans;
 }
 
-export function scanUuids(text: string, skipSpans: Span[]): StatHit[] {
-  const hits: StatHit[] = [];
-  UUID_SPAN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = UUID_SPAN_RE.exec(text)) !== null) {
-    const start = m.index;
-    const end = start + m[1].length;
-    if (!overlapsAnySpan(start, end, skipSpans)) {
-      hits.push({
-        start,
-        end,
-        value: m[1],
-        layer: 'statistical',
-        ruleId: 'statistical:uuid',
-      });
-    }
+export interface ParameterExpansion extends Span {
+  fallback?: Span;
+}
+
+// Match simple shell references and defaults without interpreting the shell.
+export function scanParameterExpansions(text: string): ParameterExpansion[] {
+  if (!text.includes('${')) return [];
+  const expansions: ParameterExpansion[] = [];
+  const re = /\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?::[-=]([^{}\r\n]*))?\}/gd;
+  for (const m of text.matchAll(re)) {
+    const fallback = m.indices?.[1];
+    expansions.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      fallback: fallback ? { start: fallback[0], end: fallback[1] } : undefined,
+    });
   }
-  return hits;
+  return expansions;
 }
 
 function hasAtLeastNDistinctChars(s: string, minDistinct: number): boolean {
@@ -218,10 +216,32 @@ function isFilePathLike(s: string): boolean {
   return false;
 }
 
+// Require a version or a slash-delimited name, and lexical words in every segment.
+function isVersionedIdentifier(s: string): boolean {
+  if (!/^[a-z][a-z0-9./-]*$/.test(s) || !/[/-].*[0-9]|\//.test(s)) return false;
+  const isWord = (word: string) => /^[a-z]{2,}$/.test(word) && (
+    KNOWN_DEV_CHUNKS.has(word) ||
+    Math.min(getCl100kTokenCount(word), getCl100kTokenCount(' ' + word)) <= Math.max(1, word.length / 2.5)
+  );
+  let words = 0;
+  for (const section of s.split('/')) {
+    let sectionWords = 0;
+    for (const part of section.split(/[-.]/)) {
+      if (/^(?:v\d{1,3}|\d{1,2})$/.test(part)) continue;
+      const word = part.replace(/\d{1,2}$/, '');
+      if (!isWord(word)) return false;
+      sectionWords++;
+    }
+    if (sectionWords === 0) return false;
+    words += sectionWords;
+  }
+  return words >= 2;
+}
+
 const KNOWN_DEV_CHUNKS = new Set([
   'k8s', 's3', 'b2', 'v1', 'v2', 'v3', 'x86', '64', '32', 'utf8', 'sha1',
   'sha256', 'sha512', 'md5', 'oauth2', 'http2', 'tls1', 'ipv4', 'ipv6',
-  'i18n', 'l10n', 'ec2', 'rds', 'sqs', 'sns', 'iam', 'cdn', 'jvm',
+  'i18n', 'l10n', 'ec2', 'rds', 'sqs', 'sns', 'iam', 'cdn', 'jvm', 'gpt',
 ]);
 
 function isDecomposableIdentifier(s: string): boolean {
@@ -290,9 +310,7 @@ export function evaluateStatisticalCandidate(
   if (HANDLE_EXACT_RE.test(candidate)) return null;
   if (PLACEHOLDER_RE.test(candidate)) return null;
 
-  if (UUID_RE.test(candidate)) {
-    return { ruleId: 'statistical:uuid' };
-  }
+  if (UUID_RE.test(candidate)) return null;
 
   if (candidate.length < options.statsOpts.minLength) return null;
 
@@ -310,6 +328,7 @@ export function evaluateStatisticalCandidate(
   }
 
   if (!hasAtLeastNDistinctChars(candidate, 3)) return null;
+  if (isVersionedIdentifier(candidate)) return null;
 
   if (
     SEMVER_RE.test(candidate) ||
@@ -456,7 +475,20 @@ export function scanUrls(
         if (segEnd === -1 || segEnd > pathEnd) segEnd = pathEnd;
         if (segEnd > segStart) {
           const seg = text.slice(segStart, segEnd);
-          if (!FILE_EXT_RE.test(seg)) {
+          const prefix = text.slice(authStart, segStart);
+          const githubRef = /^github\.com\/[\w.-]+\/[\w.-]+\/(?:blob|tree|commit)\/$/i.test(prefix) &&
+            /^[0-9a-f]{7,40}$/i.test(seg);
+          const dot = seg.indexOf('.');
+          const uuid = dot === -1 ? seg : seg.slice(0, dot);
+          if (UUID_RE.test(uuid)) {
+            hits.push({
+              start: segStart,
+              end: segStart + uuid.length,
+              value: uuid,
+              layer: 'statistical',
+              ruleId: 'statistical:uuid',
+            });
+          } else if (!githubRef && !FILE_EXT_RE.test(seg)) {
             const evalRes = evaluateStatisticalCandidate(seg, {
               isAssignmentRhs: false,
               statsOpts,

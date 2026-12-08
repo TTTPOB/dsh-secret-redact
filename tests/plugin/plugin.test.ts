@@ -29,6 +29,31 @@ function extractSingleHandle(text: string): string {
   return matches[0]!;
 }
 
+test('tool results propagate short learned credentials only in the originating session', async (t) => {
+  const rig = await createDshTestRig();
+  t.after(() => rig.dispose());
+  await rig.ctx.plugin(secretRedact, { vaultDir: rig.vaultDir });
+  const a = await rig.createAgent('originating-session');
+  const b = await rig.createAgent('independent-session');
+  const secret = synthShortSecret();
+  const first = join(rig.workspaceDir, 'first.json');
+  const echo = join(rig.workspaceDir, 'echo.txt');
+  writeFileSync(first, JSON.stringify({ password: secret }));
+  writeFileSync(echo, `cached ${secret}`);
+  let sequence = 0;
+  const read = async (agent: typeof a, path: string) => {
+    const result = await executeModelToolFixture(rig.ctx, {
+      callId: ToolCallId(`session-probe-${sequence++}`), name: 'read', arguments: { file_path: path },
+      agent, signal: new AbortController().signal,
+    });
+    assert.equal(result.isError, false);
+    return result.content.map(b => b.type === 'text' ? b.text : '').join('\n');
+  };
+  assert.ok(!(await read(a, first)).includes(secret));
+  assert.ok(!(await read(a, echo)).includes(secret));
+  assert.ok((await read(b, echo)).includes(secret));
+});
+
 test('system prompt section is injected when enabled and omitted when disabled', async (t) => {
   const rigEnabled = await createDshTestRig();
   t.after(() => rigEnabled.dispose());
