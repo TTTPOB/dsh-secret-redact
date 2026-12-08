@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tgz
+# Scratch notes and research exports; never committed.
+.work/
+# Generated or downloaded evaluation data (large, reproducible from scripts).
+eval/generated/
+eval/downloads/
+.artifacts/

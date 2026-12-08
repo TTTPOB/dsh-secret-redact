@@ -1,0 +1,1307 @@
+import { HANDLE_PATTERN } from '../contracts.ts';
+import type {
+  CreateRedactorOptions,
+  DetectionLayer,
+  Hit,
+  JsonValue,
+  RedactOptions,
+  RedactResult,
+  Redactor,
+  ResultParts,
+  StatisticalOptions,
+} from '../contracts.ts';
+import { scanCliFlags } from './cli.ts';
+import { compileFormatRules, scanFormatRules } from './format.ts';
+import type { CompiledFormatRule, ObjectScope } from './format.ts';
+import { compileRules, matchPathSegments, normalizeKey } from './rules.ts';
+import type { CompiledRules, DocumentPathStep } from './rules.ts';
+import {
+  PLACEHOLDER_RE,
+  collectPlaceholderSpans,
+  collectSkipSpans,
+  evaluateStatisticalCandidate,
+  isCoveredByAnySpan,
+  overlapsAnySpan,
+  scanUnstructuredCandidates,
+  scanUrls,
+  scanUuids,
+} from './statistical.ts';
+import type { Span } from './statistical.ts';
+import { parseStructuredDocuments } from './structured.ts';
+import type { ParsedLeaf } from './structured.ts';
+import { restoreText } from './restore.ts';
+
+const DEFAULT_STATISTICAL: StatisticalOptions = {
+  minLength: 12,
+  maxCharsPerToken: 2.5,
+};
+
+const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
+const UPPER_ENV_RE = /^[A-Z][A-Z0-9_]*$/;
+const MIN_PROPAGATE_LEN = 4;
+
+const LAYER_PRIORITY: Record<DetectionLayer, number> = {
+  field: 4,
+  format: 3,
+  statistical: 2,
+  known: 1,
+};
+
+interface InternalHit {
+  start: number;
+  end: number;
+  value: string;
+  layer: DetectionLayer;
+  ruleId: string;
+  propagateValues?: string[];
+}
+
+interface ContextFormatEntry {
+  requireContext: string[];
+  compiled: CompiledFormatRule;
+}
+
+interface JsonLeafTarget {
+  nonString?: true;
+  text: string;
+  handleSpans: Span[];
+  placeholderSpans: Span[];
+  hits: InternalHit[];
+}
+
+const SET_COOKIE_ATTRS = new Set([
+  'path',
+  'domain',
+  'expires',
+  'max-age',
+  'samesite',
+  'httponly',
+  'secure',
+  'partitioned',
+  'priority',
+]);
+
+function collectExistingHandleSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  const re = new RegExp(HANDLE_PATTERN.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    spans.push({ start: m.index, end: m.index + m[0].length });
+  }
+  return spans;
+}
+
+function findTrimmedBounds(text: string): [number, number] {
+  let s = 0;
+  let e = text.length;
+  while (s < e && /\s/.test(text[s])) s++;
+  while (e > s && /\s/.test(text[e - 1])) e--;
+  return [s, e];
+}
+
+function matchEnvSuffix(rawKey: string, compiled: CompiledRules): string | undefined {
+  if (!UPPER_ENV_RE.test(rawKey)) return undefined;
+  for (const suffix of compiled.envSuffixes) {
+    if (rawKey.endsWith(suffix)) {
+      return suffix;
+    }
+  }
+  return undefined;
+}
+
+function emitHeaderValueHits(
+  headerNameLower: string,
+  valText: string,
+  valOffset: number,
+  ruleId: string,
+  addHit: (h: InternalHit) => void,
+): void {
+  const trimmed = valText.trim();
+  if (trimmed.length === 0) return;
+
+  const leadingWs = valText.length - valText.trimStart().length;
+  const baseStart = valOffset + leadingWs;
+
+  if (headerNameLower === 'authorization' || headerNameLower === 'proxy-authorization') {
+    const schemeMatch = /^(?:Bearer|Basic|Token|Digest|ApiKey)\s+(.+)$/i.exec(trimmed);
+    if (schemeMatch && schemeMatch[1].trim().length > 0) {
+      const token = schemeMatch[1].trim();
+      const idx = trimmed.indexOf(token);
+      addHit({
+        start: baseStart + idx,
+        end: baseStart + idx + token.length,
+        value: token,
+        layer: 'field',
+        ruleId,
+      });
+      return;
+    }
+  }
+
+  if (headerNameLower === 'cookie' || headerNameLower === 'set-cookie') {
+    if (trimmed.includes('=')) {
+      const partRe = /([^;=,\s][^;=]*?)=([^;\r\n]*)/g;
+      let m: RegExpExecArray | null;
+      let matchedAny = false;
+      while ((m = partRe.exec(trimmed)) !== null) {
+        const kLower = m[1].trim().toLowerCase();
+        if (headerNameLower === 'set-cookie' && SET_COOKIE_ATTRS.has(kLower)) {
+          continue;
+        }
+        const vRaw = m[2];
+        const vTrim = vRaw.trim();
+        if (vTrim.length === 0) continue;
+        const eqPos = m.index + m[1].length + 1;
+        const vLead = vRaw.length - vRaw.trimStart().length;
+        const vStart = baseStart + eqPos + vLead;
+        addHit({
+          start: vStart,
+          end: vStart + vTrim.length,
+          value: vTrim,
+          layer: 'field',
+          ruleId,
+        });
+        matchedAny = true;
+      }
+      if (matchedAny) return;
+    }
+  }
+
+  addHit({
+    start: baseStart,
+    end: baseStart + trimmed.length,
+    value: trimmed,
+    layer: 'field',
+    ruleId,
+  });
+}
+
+function scanHttpHeadersInText(
+  text: string,
+  compiled: CompiledRules,
+  addHit: (h: InternalHit) => void,
+): void {
+  if (compiled.headers.size === 0) return;
+
+  const lineHeaderRe = /(?:^|[\r\n])([A-Za-z][A-Za-z0-9-]*)[ \t]*:[ \t]*([^\r\n]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = lineHeaderRe.exec(text)) !== null) {
+    const hName = m[1];
+    const hLower = hName.toLowerCase();
+    if (!compiled.headers.has(hLower)) continue;
+    const valRaw = m[2];
+    const valOffset = m.index + m[0].length - valRaw.length;
+    emitHeaderValueHits(hLower, valRaw, valOffset, `generic:header:${hLower}`, addHit);
+  }
+}
+
+function scanTextAssignments(
+  text: string,
+  compiled: CompiledRules,
+  coveredRanges: Span[],
+  addHit: (h: InternalHit) => void,
+): void {
+  // Match `export? KEY=VALUE` on lines or inline shell assignments.
+  const assignRe = /(?:^|[\r\n\s;|&(])(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)=/g;
+  let m: RegExpExecArray | null;
+
+  while ((m = assignRe.exec(text)) !== null) {
+    const rawKey = m[1];
+    const eqPos = m.index + m[0].length - 1;
+    if (eqPos + 1 >= text.length || text[eqPos + 1] === '=') continue;
+    if (overlapsAnySpan(m.index, eqPos + 1, coveredRanges)) continue;
+
+    // Skip URL query param assignments (`?k=v` / `&k=v`).
+    const keyStart = eqPos - rawKey.length;
+    if (keyStart > 0 && (text[keyStart - 1] === '?' || text[keyStart - 1] === '&')) {
+      continue;
+    }
+
+    const normKey = normalizeKey(rawKey);
+    let ruleId: string | undefined;
+
+    const swEnv = compiled.softwareEnvVars.get(rawKey);
+    if (swEnv) {
+      ruleId = `software:${swEnv}:env:${rawKey}`;
+    } else {
+      const suffix = matchEnvSuffix(rawKey, compiled);
+      if (suffix && !compiled.notSecretKeys.has(normKey)) {
+        ruleId = `generic:env-suffix:${rawKey}`;
+      } else if (!compiled.notSecretKeys.has(normKey) && compiled.genericKeys.has(normKey)) {
+        ruleId = `generic:key:${normKey}`;
+      }
+    }
+
+    if (!ruleId) continue;
+
+    // Extract RHS value up to whitespace / comment / closing delimiter, or inside quotes.
+    let valStart = eqPos + 1;
+    let valEnd = valStart;
+    let val = '';
+
+    const firstCh = text[valStart];
+    if (firstCh === '"' || firstCh === "'") {
+      valStart += 1;
+      let i = valStart;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') {
+        if (firstCh === '"' && text[i] === '\\' && i + 1 < text.length) {
+          val += text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (text[i] === firstCh) break;
+        val += text[i];
+        i++;
+      }
+      if (i < text.length && text[i] === firstCh) {
+        valEnd = i;
+      } else {
+        // Unclosed quote: take through end of line without retreating onto the opening quote.
+        valEnd = i;
+        val = text.slice(valStart, valEnd);
+      }
+    } else {
+      if (text.startsWith('{{', valStart)) {
+        const closeIdx = text.indexOf('}}', valStart + 2);
+        const nlIdx = text.indexOf('\n', valStart);
+        if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+          valEnd = closeIdx + 2;
+          val = text.slice(valStart, valEnd);
+        }
+      }
+      if (valEnd === valStart) {
+        let i = valStart;
+        while (i < text.length && !/[\s]/.test(text[i])) {
+          if (text[i] === ';' || text[i] === ')') break;
+          i++;
+        }
+        valEnd = i;
+        while (valEnd > valStart && (text[valEnd - 1] === ',' || text[valEnd - 1] === ']')) {
+          valEnd--;
+        }
+        val = text.slice(valStart, valEnd);
+      }
+    }
+
+    if (val.trim().length > 0 && valEnd > valStart && !PLACEHOLDER_RE.test(val.trim())) {
+      const rawSlice = text.slice(valStart, valEnd);
+      addHit({
+        start: valStart,
+        end: valEnd,
+        value: rawSlice,
+        propagateValues: val !== rawSlice ? [val] : undefined,
+        layer: 'field',
+        ruleId,
+      });
+    }
+  }
+}
+
+function mapSubOffset(leaf: ParsedLeaf, subOffset: number): number {
+  if (!leaf.offsetMap) {
+    return leaf.start + subOffset;
+  }
+  const idx = Math.max(0, Math.min(subOffset, leaf.offsetMap.length - 1));
+  return leaf.offsetMap[idx];
+}
+
+function pickHighestPriorityHit(hits: InternalHit[]): InternalHit {
+  let best = hits[0];
+  for (let i = 1; i < hits.length; i++) {
+    if (LAYER_PRIORITY[hits[i].layer] > LAYER_PRIORITY[best.layer]) {
+      best = hits[i];
+    }
+  }
+  return best;
+}
+
+function mergeOverlappingHits(hits: InternalHit[], text: string): InternalHit[] {
+  if (hits.length === 0) return [];
+  const sorted = [...hits].sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start;
+    if (a.end !== b.end) return b.end - a.end;
+    return LAYER_PRIORITY[b.layer] - LAYER_PRIORITY[a.layer];
+  });
+
+  const merged: InternalHit[] = [];
+  for (const h of sorted) {
+    if (merged.length === 0) {
+      merged.push({ ...h });
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    if (h.start < prev.end) {
+      if (h.end > prev.end) {
+        prev.end = h.end;
+        prev.value = text.slice(prev.start, prev.end);
+      }
+      if (LAYER_PRIORITY[h.layer] > LAYER_PRIORITY[prev.layer]) {
+        prev.layer = h.layer;
+        prev.ruleId = h.ruleId;
+      }
+    } else {
+      merged.push({ ...h });
+    }
+  }
+  return merged;
+}
+
+function matchLeafFieldRule(
+  leaf: { path: DocumentPathStep[]; rawKey?: string; normKey?: string },
+  compiled: CompiledRules,
+): { ruleId: string; isHeader?: string } | null {
+  // 1. Structural PathRules (exempt from notSecretKeys since path provides exact context).
+  for (const pr of compiled.pathRules) {
+    if (matchPathSegments(pr.segments, leaf.path)) {
+      return { ruleId: `software:${pr.softwareId}:path:${pr.rawPath}` };
+    }
+  }
+
+  // 2. Software envVars, generic envSuffixes, and HTTP headers.
+  if (leaf.rawKey) {
+    const swEnv = compiled.softwareEnvVars.get(leaf.rawKey);
+    if (swEnv) {
+      return { ruleId: `software:${swEnv}:env:${leaf.rawKey}` };
+    }
+    const suffix = matchEnvSuffix(leaf.rawKey, compiled);
+    if (suffix && (!leaf.normKey || !compiled.notSecretKeys.has(leaf.normKey))) {
+      return { ruleId: `generic:env-suffix:${leaf.rawKey}` };
+    }
+    const headerLower = leaf.rawKey.trim().toLowerCase();
+    if (compiled.headers.has(headerLower)) {
+      return { ruleId: `generic:header:${headerLower}`, isHeader: headerLower };
+    }
+  }
+
+  // 3. Generic keys (guarded by notSecretKeys).
+  if (leaf.normKey && !compiled.notSecretKeys.has(leaf.normKey)) {
+    if (compiled.genericKeys.has(leaf.normKey)) {
+      return { ruleId: `generic:key:${leaf.normKey}` };
+    }
+  }
+
+  return null;
+}
+
+function extractJsonValueSiblings(obj: { [key: string]: JsonValue }): Record<string, string> {
+  const siblings: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      siblings[normalizeKey(k)] = String(v);
+    }
+  }
+  return siblings;
+}
+
+function buildObjectScopeLower(obj: { [key: string]: JsonValue }): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(obj)) {
+    parts.push(k);
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      parts.push(String(v));
+    }
+  }
+  return parts.join('\n').toLowerCase();
+}
+
+export function createRedactor(options: CreateRedactorOptions): Redactor {
+  const compiledRules = compileRules(options.rules);
+  const allFormatRules = [...options.formats, ...(options.rules.formats ?? [])];
+  const compiledFormats: CompiledFormatRule[] = compileFormatRules(allFormatRules);
+  const contextFormatEntries: ContextFormatEntry[] = allFormatRules
+    .filter((r) => r.requireContext && r.requireContext.length > 0)
+    .map((r) => ({
+      requireContext: r.requireContext!.map((k) => k.toLowerCase()),
+      compiled: compileFormatRules([{ ...r, requireContext: undefined }])[0],
+    }));
+
+  const statsOpts: StatisticalOptions = {
+    minLength: options.statistical?.minLength ?? DEFAULT_STATISTICAL.minLength,
+    maxCharsPerToken:
+      options.statistical?.maxCharsPerToken ?? DEFAULT_STATISTICAL.maxCharsPerToken,
+  };
+  const vault = options.vault;
+
+  function scanFormatsWithScope(
+    text: string,
+    lowerText: string,
+    scopes: ObjectScope[],
+    enclosingScopeLower?: string,
+  ) {
+    const hits = scanFormatRules(text, lowerText, compiledFormats, scopes);
+    if (enclosingScopeLower && scopes.length === 0) {
+      for (const entry of contextFormatEntries) {
+        if (entry.requireContext.some((kw) => enclosingScopeLower.includes(kw))) {
+          for (const fh of scanFormatRules(text, lowerText, [entry.compiled], [])) {
+            hits.push(fh);
+          }
+        }
+      }
+    }
+    return hits;
+  }
+
+  function isEligibleHit(h: InternalHit, handleSpans: Span[]): boolean {
+    if (h.start >= h.end) return false;
+    const trimmed = h.value.trim();
+    if (trimmed.length === 0) return false;
+    if (HANDLE_EXACT_RE.test(trimmed)) return false;
+    if (PLACEHOLDER_RE.test(trimmed)) return false;
+    if (overlapsAnySpan(h.start, h.end, handleSpans)) return false;
+    return true;
+  }
+
+  function collectDetectionHits(
+    text: string,
+    depth: number,
+    handleSpans: Span[],
+    enclosingScopeLower?: string,
+  ): InternalHit[] {
+    const rawHits: InternalHit[] = [];
+
+    const addHit = (h: InternalHit): void => {
+      if (!isEligibleHit(h, handleSpans)) return;
+      rawHits.push(h);
+    };
+
+    const notSecretSpans = collectSkipSpans(text, compiledRules.notSecretFormats);
+    const placeholderSpans = collectPlaceholderSpans(text);
+    const skipSpans: Span[] = [...handleSpans, ...notSecretSpans, ...placeholderSpans];
+
+    // Step 1: Parse structured documents (JSON, INI/TOML, YAML).
+    const doc = parseStructuredDocuments(text);
+    const scopes: ObjectScope[] = doc?.scopes ?? [];
+    const completeCovered: Span[] =
+      doc && doc.complete
+        ? doc.coveredRanges.map(([s, e]) => ({ start: s, end: e }))
+        : [];
+    const leafSpans: Span[] = [];
+
+    if (doc) {
+      for (const leaf of doc.leaves) {
+        if (leaf.start < leaf.end) {
+          leafSpans.push({ start: leaf.start, end: leaf.end });
+        }
+        if (leaf.valueKind === 'null' || leaf.valueKind === 'boolean') {
+          continue;
+        }
+
+        const rawLeafText = text.slice(leaf.start, leaf.end);
+
+        const fieldMatch = matchLeafFieldRule(leaf, compiledRules);
+        if (fieldMatch) {
+          if (leaf.value.trim().length === 0) continue;
+          if (PLACEHOLDER_RE.test(leaf.value.trim())) continue;
+          if (fieldMatch.isHeader && leaf.valueKind === 'string') {
+            if (leaf.unmappedSource) {
+              const headerSubHits: InternalHit[] = [];
+              emitHeaderValueHits(
+                fieldMatch.isHeader,
+                leaf.value,
+                0,
+                fieldMatch.ruleId,
+                (hh) => {
+                  if (isEligibleHit(hh, [])) headerSubHits.push(hh);
+                },
+              );
+              if (headerSubHits.length > 0) {
+                addHit({
+                  start: leaf.start,
+                  end: leaf.end,
+                  value: rawLeafText,
+                  propagateValues: headerSubHits.map((hh) => hh.value),
+                  layer: 'field',
+                  ruleId: fieldMatch.ruleId,
+                });
+              }
+            } else if (leaf.offsetMap) {
+              emitHeaderValueHits(
+                fieldMatch.isHeader,
+                leaf.value,
+                0,
+                fieldMatch.ruleId,
+                (hh) => {
+                  const ms = mapSubOffset(leaf, hh.start);
+                  const me = mapSubOffset(leaf, hh.end);
+                  if (me > ms) {
+                    const rawSlice = text.slice(ms, me);
+                    addHit({
+                      start: ms,
+                      end: me,
+                      value: rawSlice,
+                      propagateValues: rawSlice !== hh.value ? [hh.value] : undefined,
+                      layer: 'field',
+                      ruleId: hh.ruleId,
+                    });
+                  }
+                },
+              );
+            } else {
+              emitHeaderValueHits(
+                fieldMatch.isHeader,
+                leaf.value,
+                leaf.start,
+                fieldMatch.ruleId,
+                addHit,
+              );
+            }
+          } else {
+            addHit({
+              start: leaf.start,
+              end: leaf.end,
+              value: rawLeafText,
+              propagateValues: rawLeafText !== leaf.value ? [leaf.value] : undefined,
+              layer: 'field',
+              ruleId: fieldMatch.ruleId,
+            });
+          }
+          continue;
+        }
+
+        if (leaf.valueKind !== 'string' || leaf.value.length === 0) continue;
+
+        // Multi-word or embedded-structured string leaves (e.g. JSON inside JSON or stderr logs).
+        const trimmedVal = leaf.value.trimStart();
+        const looksEmbeddedJson =
+          (trimmedVal.startsWith('{') || trimmedVal.startsWith('[')) &&
+          trimmedVal.includes(':');
+        const looksEmbeddedAssign =
+          leaf.value.includes('=') &&
+          !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(leaf.value) &&
+          /[A-Za-z0-9_-]=[^=]/.test(leaf.value);
+        if (/\s/.test(leaf.value) || looksEmbeddedJson || looksEmbeddedAssign) {
+          if (depth < 2) {
+            const subHandles = collectExistingHandleSpans(leaf.value);
+            const subHits = collectDetectionHits(leaf.value, depth + 1, subHandles);
+            if (subHits.length > 0) {
+              if (leaf.unmappedSource) {
+                const best = pickHighestPriorityHit(subHits);
+                const propVals: string[] = [];
+                for (const sh of subHits) {
+                  propVals.push(sh.value);
+                  if (sh.propagateValues) propVals.push(...sh.propagateValues);
+                }
+                addHit({
+                  start: leaf.start,
+                  end: leaf.end,
+                  value: rawLeafText,
+                  propagateValues: propVals,
+                  layer: best.layer,
+                  ruleId: best.ruleId,
+                });
+              } else {
+                for (const sh of subHits) {
+                  const mappedStart = mapSubOffset(leaf, sh.start);
+                  const mappedEnd = mapSubOffset(leaf, sh.end);
+                  if (mappedEnd > mappedStart) {
+                    const rawSlice = text.slice(mappedStart, mappedEnd);
+                    const propVals = sh.propagateValues
+                      ? [sh.value, ...sh.propagateValues]
+                      : rawSlice !== sh.value
+                        ? [sh.value]
+                        : undefined;
+                    addHit({
+                      start: mappedStart,
+                      end: mappedEnd,
+                      value: rawSlice,
+                      propagateValues: propVals,
+                      layer: sh.layer,
+                      ruleId: sh.ruleId,
+                    });
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        // Single-token string leaf: check URL first, then statistical/format/UUID.
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(leaf.value)) {
+          const { hits: urlHits } = scanUrls(
+            leaf.value,
+            compiledRules,
+            statsOpts,
+            [],
+          );
+          const leafSkip = [
+            ...collectSkipSpans(leaf.value, compiledRules.notSecretFormats),
+            ...collectPlaceholderSpans(leaf.value),
+          ];
+          const uuidHits = scanUuids(leaf.value, leafSkip);
+          const fmtHits =
+            leaf.offsetMap || leaf.unmappedSource
+              ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
+              : [];
+
+          const combinedSubHits: InternalHit[] = [
+            ...urlHits.map((uh) => ({
+              start: uh.start,
+              end: uh.end,
+              value: uh.value,
+              layer: uh.layer as DetectionLayer,
+              ruleId: uh.ruleId,
+            })),
+            ...uuidHits.map((uh) => ({
+              start: uh.start,
+              end: uh.end,
+              value: uh.value,
+              layer: uh.layer as DetectionLayer,
+              ruleId: uh.ruleId,
+            })),
+            ...fmtHits.map((fh) => ({
+              start: fh.start,
+              end: fh.end,
+              value: fh.value,
+              layer: 'format' as DetectionLayer,
+              ruleId: fh.ruleId,
+            })),
+          ].filter((sh) => isEligibleHit(sh, []));
+
+          if (combinedSubHits.length > 0) {
+            if (leaf.unmappedSource) {
+              const best = pickHighestPriorityHit(combinedSubHits);
+              addHit({
+                start: leaf.start,
+                end: leaf.end,
+                value: rawLeafText,
+                propagateValues: combinedSubHits.map((sh) => sh.value),
+                layer: best.layer,
+                ruleId: best.ruleId,
+              });
+            } else {
+              for (const sh of combinedSubHits) {
+                const mappedStart = mapSubOffset(leaf, sh.start);
+                const mappedEnd = mapSubOffset(leaf, sh.end);
+                if (mappedEnd > mappedStart) {
+                  const rawSlice = text.slice(mappedStart, mappedEnd);
+                  addHit({
+                    start: mappedStart,
+                    end: mappedEnd,
+                    value: rawSlice,
+                    propagateValues: rawSlice !== sh.value ? [sh.value] : undefined,
+                    layer: sh.layer,
+                    ruleId: sh.ruleId,
+                  });
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        if (!overlapsAnySpan(leaf.start, leaf.end, skipSpans)) {
+          const leafSkip = [
+            ...collectSkipSpans(leaf.value, compiledRules.notSecretFormats),
+            ...collectPlaceholderSpans(leaf.value),
+          ];
+          const uuidHits =
+            leaf.offsetMap || leaf.unmappedSource ? scanUuids(leaf.value, leafSkip) : [];
+          const fmtHits =
+            leaf.offsetMap || leaf.unmappedSource
+              ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
+              : [];
+          const statRes = evaluateStatisticalCandidate(leaf.value, {
+            isAssignmentRhs: false,
+            statsOpts,
+            notSecretFormats: compiledRules.notSecretFormats,
+          });
+
+          if (leaf.unmappedSource) {
+            const subHits: InternalHit[] = [
+              ...(statRes
+                ? [
+                    {
+                      start: 0,
+                      end: leaf.value.length,
+                      value: leaf.value,
+                      layer: 'statistical' as DetectionLayer,
+                      ruleId: statRes.ruleId,
+                    },
+                  ]
+                : []),
+              ...uuidHits.map((uh) => ({
+                start: uh.start,
+                end: uh.end,
+                value: uh.value,
+                layer: uh.layer as DetectionLayer,
+                ruleId: uh.ruleId,
+              })),
+              ...fmtHits.map((fh) => ({
+                start: fh.start,
+                end: fh.end,
+                value: fh.value,
+                layer: 'format' as DetectionLayer,
+                ruleId: fh.ruleId,
+              })),
+            ].filter((sh) => isEligibleHit(sh, []));
+
+            if (subHits.length > 0) {
+              const best = pickHighestPriorityHit(subHits);
+              addHit({
+                start: leaf.start,
+                end: leaf.end,
+                value: rawLeafText,
+                propagateValues: subHits.map((sh) => sh.value),
+                layer: best.layer,
+                ruleId: best.ruleId,
+              });
+            }
+          } else {
+            if (statRes) {
+              addHit({
+                start: leaf.start,
+                end: leaf.end,
+                value: rawLeafText,
+                propagateValues: rawLeafText !== leaf.value ? [leaf.value] : undefined,
+                layer: 'statistical',
+                ruleId: statRes.ruleId,
+              });
+            } else {
+              for (const uh of uuidHits) {
+                const ms = mapSubOffset(leaf, uh.start);
+                const me = mapSubOffset(leaf, uh.end);
+                if (me > ms) {
+                  const rawSlice = text.slice(ms, me);
+                  addHit({
+                    start: ms,
+                    end: me,
+                    value: rawSlice,
+                    propagateValues: rawSlice !== uh.value ? [uh.value] : undefined,
+                    layer: uh.layer,
+                    ruleId: uh.ruleId,
+                  });
+                }
+              }
+              for (const fh of fmtHits) {
+                const ms = mapSubOffset(leaf, fh.start);
+                const me = mapSubOffset(leaf, fh.end);
+                if (me > ms) {
+                  const rawSlice = text.slice(ms, me);
+                  addHit({
+                    start: ms,
+                    end: me,
+                    value: rawSlice,
+                    propagateValues: rawSlice !== fh.value ? [fh.value] : undefined,
+                    layer: 'format',
+                    ruleId: fh.ruleId,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Step 2: Line-level HTTP headers, assignments, and command-bound CLI flags.
+    scanHttpHeadersInText(text, compiledRules, addHit);
+    const assignSkipSpans: Span[] = [
+      ...rawHits.map((h) => ({ start: h.start, end: h.end })),
+      ...(doc?.kind === 'ini' ? leafSpans : []),
+    ];
+    scanTextAssignments(text, compiledRules, assignSkipSpans, addHit);
+    for (const ch of scanCliFlags(text, compiledRules.cliFlags, compiledRules.headers)) {
+      addHit({
+        start: ch.start,
+        end: ch.end,
+        value: ch.value,
+        layer: 'field',
+        ruleId: ch.ruleId,
+      });
+    }
+
+    // Step 3: Format rules (gitleaks + custom formats).
+    const lowerText = text.toLowerCase();
+    for (const fh of scanFormatsWithScope(text, lowerText, scopes, enclosingScopeLower)) {
+      addHit({
+        start: fh.start,
+        end: fh.end,
+        value: fh.value,
+        layer: 'format',
+        ruleId: fh.ruleId,
+      });
+    }
+
+    // Step 3.5: Bounded UUID spans anywhere outside skipSpans (media/handles/placeholders).
+    for (const uh of scanUuids(text, skipSpans)) {
+      addHit({
+        start: uh.start,
+        end: uh.end,
+        value: uh.value,
+        layer: uh.layer,
+        ruleId: uh.ruleId,
+      });
+    }
+
+    // Step 4: URLs & unstructured statistical candidates outside cleanly parsed complete docs.
+    const unstructSkipSpans: Span[] = [...skipSpans, ...completeCovered];
+    const { hits: urlHits, urlRanges } = scanUrls(
+      text,
+      compiledRules,
+      statsOpts,
+      unstructSkipSpans,
+    );
+    for (const uh of urlHits) {
+      addHit({
+        start: uh.start,
+        end: uh.end,
+        value: uh.value,
+        layer: uh.layer,
+        ruleId: uh.ruleId,
+      });
+    }
+
+    const fragmentSkipSpans: Span[] = [
+      ...unstructSkipSpans,
+      ...urlRanges,
+      ...leafSpans,
+    ];
+    for (const sh of scanUnstructuredCandidates(
+      text,
+      compiledRules,
+      statsOpts,
+      fragmentSkipSpans,
+    )) {
+      addHit({
+        start: sh.start,
+        end: sh.end,
+        value: sh.value,
+        layer: sh.layer,
+        ruleId: sh.ruleId,
+      });
+    }
+
+    return rawHits;
+  }
+
+  function detectJsonLeafHits(
+    str: string,
+    path: DocumentPathStep[],
+    rawKey: string | undefined,
+    normKey: string | undefined,
+    enclosingScopeLower: string | undefined,
+    handleSpans: Span[],
+    placeholderSpans: Span[],
+  ): InternalHit[] {
+    const rawHits: InternalHit[] = [];
+    const addHit = (h: InternalHit): void => {
+      if (!isEligibleHit(h, handleSpans)) return;
+      rawHits.push(h);
+    };
+
+    const fieldMatch = matchLeafFieldRule({ path, rawKey, normKey }, compiledRules);
+    if (fieldMatch) {
+      if (str.trim().length === 0) return rawHits;
+      if (PLACEHOLDER_RE.test(str.trim())) return rawHits;
+      if (fieldMatch.isHeader) {
+        emitHeaderValueHits(fieldMatch.isHeader, str, 0, fieldMatch.ruleId, addHit);
+      } else {
+        addHit({
+          start: 0,
+          end: str.length,
+          value: str,
+          layer: 'field',
+          ruleId: fieldMatch.ruleId,
+        });
+      }
+      return rawHits;
+    }
+
+    if (str.length === 0) return rawHits;
+
+    const trimmedVal = str.trimStart();
+    const looksEmbeddedJson =
+      (trimmedVal.startsWith('{') || trimmedVal.startsWith('[')) &&
+      trimmedVal.includes(':');
+    const looksEmbeddedAssign =
+      str.includes('=') &&
+      !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(str) &&
+      /[A-Za-z0-9_-]=[^=]/.test(str);
+
+    if (/\s/.test(str) || looksEmbeddedJson || looksEmbeddedAssign) {
+      for (const sh of collectDetectionHits(str, 1, handleSpans, enclosingScopeLower)) {
+        addHit(sh);
+      }
+      return rawHits;
+    }
+
+    const notSecretSpans = collectSkipSpans(str, compiledRules.notSecretFormats);
+    const skipSpans: Span[] = [...handleSpans, ...notSecretSpans, ...placeholderSpans];
+
+    const lowerStr = str.toLowerCase();
+    for (const fh of scanFormatsWithScope(str, lowerStr, [], enclosingScopeLower)) {
+      addHit({
+        start: fh.start,
+        end: fh.end,
+        value: fh.value,
+        layer: 'format',
+        ruleId: fh.ruleId,
+      });
+    }
+
+    for (const uh of scanUuids(str, skipSpans)) {
+      addHit({
+        start: uh.start,
+        end: uh.end,
+        value: uh.value,
+        layer: uh.layer,
+        ruleId: uh.ruleId,
+      });
+    }
+
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(str)) {
+      const { hits: urlHits } = scanUrls(str, compiledRules, statsOpts, []);
+      for (const uh of urlHits) {
+        addHit({
+          start: uh.start,
+          end: uh.end,
+          value: uh.value,
+          layer: uh.layer,
+          ruleId: uh.ruleId,
+        });
+      }
+      return rawHits;
+    }
+
+    if (!overlapsAnySpan(0, str.length, skipSpans)) {
+      const statRes = evaluateStatisticalCandidate(str, {
+        isAssignmentRhs: false,
+        statsOpts,
+        notSecretFormats: compiledRules.notSecretFormats,
+      });
+      if (statRes) {
+        addHit({
+          start: 0,
+          end: str.length,
+          value: str,
+          layer: 'statistical',
+          ruleId: statRes.ruleId,
+        });
+      }
+    }
+
+    return rawHits;
+  }
+
+  function collectJsonValueTargets(
+    node: JsonValue,
+    path: DocumentPathStep[],
+    rawKey: string | undefined,
+    normKey: string | undefined,
+    enclosingScopeLower: string | undefined,
+    targets: JsonLeafTarget[],
+  ): void {
+    if (typeof node === 'string') {
+      const handleSpans = collectExistingHandleSpans(node);
+      const placeholderSpans = collectPlaceholderSpans(node);
+      const hits = detectJsonLeafHits(
+        node,
+        path,
+        rawKey,
+        normKey,
+        enclosingScopeLower,
+        handleSpans,
+        placeholderSpans,
+      );
+      targets.push({ text: node, handleSpans, placeholderSpans, hits });
+      return;
+    }
+
+    // Booleans are never credentials; masking `true` would also propagate to every `true` in the result.
+    if (typeof node === 'number') {
+      const text = String(node);
+      const field = matchLeafFieldRule({ path, rawKey, normKey }, compiledRules);
+      const hits: InternalHit[] = field
+        ? [{ start: 0, end: text.length, value: text, layer: 'field', ruleId: field.ruleId }]
+        : [];
+      targets.push({ text, nonString: true, handleSpans: [], placeholderSpans: [], hits });
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const itemSiblings =
+          item !== null && typeof item === 'object' && !Array.isArray(item)
+            ? extractJsonValueSiblings(item)
+            : undefined;
+        const step: DocumentPathStep = { kind: 'elem', siblings: itemSiblings };
+        collectJsonValueTargets(
+          item,
+          [...path, step],
+          rawKey,
+          normKey,
+          enclosingScopeLower,
+          targets,
+        );
+      }
+      return;
+    }
+
+    if (node !== null && typeof node === 'object') {
+      const objScopeLower = buildObjectScopeLower(node);
+      for (const [k, v] of Object.entries(node)) {
+        if (v === undefined) continue;
+        const nk = normalizeKey(k);
+        const childSiblings =
+          v !== null && typeof v === 'object' && !Array.isArray(v)
+            ? extractJsonValueSiblings(v)
+            : undefined;
+        const step: DocumentPathStep = {
+          kind: 'prop',
+          normKey: nk,
+          siblings: childSiblings,
+        };
+        collectJsonValueTargets(v, [...path, step], k, nk, objScopeLower, targets);
+      }
+    }
+  }
+
+  function projectJsonValue(
+    node: JsonValue,
+    replacements: (string | undefined)[],
+    cursor: { idx: number },
+  ): JsonValue {
+    if (typeof node === 'string' || typeof node === 'number') {
+      const next = replacements[cursor.idx++];
+      return next !== undefined ? next : node;
+    }
+
+    if (Array.isArray(node)) {
+      let changed = false;
+      const out: JsonValue[] = new Array(node.length);
+      for (let i = 0; i < node.length; i++) {
+        const proj = projectJsonValue(node[i], replacements, cursor);
+        if (proj !== node[i]) changed = true;
+        out[i] = proj;
+      }
+      return changed ? out : node;
+    }
+
+    if (node !== null && typeof node === 'object') {
+      let changed = false;
+      const entries = Object.entries(node).map(([k, v]) => {
+        if (v === undefined) return [k, v] as const;
+        const proj = projectJsonValue(v, replacements, cursor);
+        if (proj !== v) changed = true;
+        return [k, proj] as const;
+      });
+      return changed ? Object.fromEntries(entries) : node;
+    }
+
+    return node;
+  }
+
+  const propagationOnly = new Set<string>();
+
+  function addKnownCandidates(hits: InternalHit[], knownSet: Set<string>): void {
+    for (const h of hits) {
+      if (h.value.length >= MIN_PROPAGATE_LEN) {
+        knownSet.add(h.value);
+      }
+      if (h.propagateValues) {
+        for (const pv of h.propagateValues) {
+          if (pv.length >= MIN_PROPAGATE_LEN) {
+            knownSet.add(pv);
+            propagationOnly.add(pv);
+          }
+        }
+      }
+    }
+  }
+
+  function applyKnownPropagation(
+    text: string,
+    hits: InternalHit[],
+    handleSpans: Span[],
+    placeholderSpans: Span[],
+    sortedKnown: string[],
+  ): void {
+    if (text.length === 0 || sortedKnown.length === 0) return;
+    const existingHitSpans: Span[] = hits.map((h) => ({ start: h.start, end: h.end }));
+
+    for (const secret of sortedKnown) {
+      let searchFrom = 0;
+      while (true) {
+        const idx = text.indexOf(secret, searchFrom);
+        if (idx === -1) break;
+        const end = idx + secret.length;
+        if (
+          !overlapsAnySpan(idx, end, handleSpans) &&
+          !overlapsAnySpan(idx, end, placeholderSpans) &&
+          !isCoveredByAnySpan(idx, end, existingHitSpans)
+        ) {
+          hits.push({
+            start: idx,
+            end,
+            value: secret,
+            layer: 'known',
+            ruleId: 'known:vault',
+          });
+          existingHitSpans.push({ start: idx, end });
+        }
+        searchFrom = idx + 1;
+      }
+    }
+  }
+
+  function projectTextHits(
+    text: string,
+    hits: InternalHit[],
+    allHits: Hit[],
+  ): string {
+    const merged = mergeOverlappingHits(hits, text);
+    if (merged.length === 0) return text;
+
+    let out = '';
+    let cursor = 0;
+    for (const h of merged) {
+      out += text.slice(cursor, h.start);
+      const valForVault = text.slice(h.start, h.end);
+      const id = vault.put(valForVault);
+      out += `[::redaction__${id}]`;
+      cursor = h.end;
+      allHits.push({
+        start: h.start,
+        end: h.end,
+        layer: h.layer,
+        ruleId: h.ruleId,
+      });
+    }
+    out += text.slice(cursor);
+    return out;
+  }
+
+  function redactResult(
+    parts: ResultParts,
+    redactOptions?: RedactOptions,
+  ): { parts: ResultParts; hits: Hit[]; changedScalarType?: true } {
+    const allHits: Hit[] = [];
+    let outTexts: string[] | undefined;
+
+    // Whole-file rule applies to text parts when filePath matches.
+    if (redactOptions?.filePath) {
+      for (const wf of compiledRules.wholeFiles) {
+        if (wf.match(redactOptions.filePath)) {
+          outTexts = parts.texts.map((t) => {
+            if (t.length === 0) return t;
+            const [s, e] = findTrimmedBounds(t);
+            if (e > s) {
+              const val = t.slice(s, e);
+              if (!HANDLE_EXACT_RE.test(val) && !PLACEHOLDER_RE.test(val)) {
+                const id = vault.put(val);
+                allHits.push({
+                  start: s,
+                  end: e,
+                  layer: 'field',
+                  ruleId: `software:${wf.softwareId}:wholeFile`,
+                });
+                return `${t.slice(0, s)}[::redaction__${id}]${t.slice(e)}`;
+              }
+            }
+            return t;
+          });
+          break;
+        }
+      }
+    }
+
+    if (outTexts !== undefined && parts.values.length === 0) {
+      return {
+        parts: { texts: outTexts, values: [] },
+        hits: allHits,
+      };
+    }
+
+    // Pass 1: Detect across all non-whole-file texts and all structured values.
+    const textTargets =
+      outTexts === undefined
+        ? parts.texts.map((t) => {
+            if (t.length === 0) {
+              return { text: t, handleSpans: [], placeholderSpans: [], hits: [] as InternalHit[] };
+            }
+            const handleSpans = collectExistingHandleSpans(t);
+            const placeholderSpans = collectPlaceholderSpans(t);
+            const hits = collectDetectionHits(t, 0, handleSpans);
+            return { text: t, handleSpans, placeholderSpans, hits };
+          })
+        : [];
+
+    const valueLeafTargets: JsonLeafTarget[] = [];
+    const valueLeafRanges: { startIdx: number; endIdx: number }[] = [];
+    for (const v of parts.values) {
+      const startIdx = valueLeafTargets.length;
+      collectJsonValueTargets(v, [], undefined, undefined, undefined, valueLeafTargets);
+      valueLeafRanges.push({ startIdx, endIdx: valueLeafTargets.length });
+    }
+
+    // Gather known secrets from both Pass 1 hits and existing vault entries.
+    const knownSet = new Set(propagationOnly);
+    for (const tt of textTargets) addKnownCandidates(tt.hits, knownSet);
+    for (const lt of valueLeafTargets) {
+      addKnownCandidates(lt.hits, knownSet);
+      if (lt.nonString && lt.hits.length > 0) knownSet.add(lt.text);
+    }
+    for (const v of vault.values()) {
+      if (v.length >= MIN_PROPAGATE_LEN) {
+        knownSet.add(v);
+      }
+    }
+
+    // Pass 2: Known-value propagation and replacement projection across every part.
+    const sortedKnown = [...knownSet].sort((a, b) => b.length - a.length);
+
+    if (outTexts === undefined) {
+      outTexts = textTargets.map((tt) => {
+        applyKnownPropagation(tt.text, tt.hits, tt.handleSpans, tt.placeholderSpans, sortedKnown);
+        return projectTextHits(tt.text, tt.hits, allHits);
+      });
+    }
+
+    let changedScalarType = false;
+    const leafReplacements: (string | undefined)[] = valueLeafTargets.map((lt) => {
+      if (!lt.nonString) {
+        applyKnownPropagation(lt.text, lt.hits, lt.handleSpans, lt.placeholderSpans, sortedKnown);
+      } else {
+        if (lt.hits.length === 0 && knownSet.has(lt.text)) {
+          lt.hits.push({ start: 0, end: lt.text.length, value: lt.text, layer: 'known', ruleId: 'known:vault' });
+        }
+        if (lt.hits.length > 0) changedScalarType = true;
+      }
+      const projected = projectTextHits(lt.text, lt.hits, allHits);
+      return projected !== lt.text ? projected : undefined;
+    });
+
+    const outValues: JsonValue[] = parts.values.map((v, vi) => {
+      const range = valueLeafRanges[vi];
+      let anyChanged = false;
+      for (let i = range.startIdx; i < range.endIdx; i++) {
+        if (leafReplacements[i] !== undefined) {
+          anyChanged = true;
+          break;
+        }
+      }
+      if (!anyChanged) return v;
+      return projectJsonValue(v, leafReplacements, { idx: range.startIdx });
+    });
+
+    return {
+      parts: { texts: outTexts, values: outValues },
+      ...(changedScalarType ? { changedScalarType: true as const } : {}),
+      hits: allHits,
+    };
+  }
+
+  function redact(text: string, redactOptions?: RedactOptions): RedactResult {
+    const res = redactResult({ texts: [text], values: [] }, redactOptions);
+    return { text: res.parts.texts[0] ?? '', hits: res.hits };
+  }
+
+  return {
+    redact,
+    redactResult,
+    restore(text: string) {
+      return restoreText(text, vault);
+    },
+  };
+}

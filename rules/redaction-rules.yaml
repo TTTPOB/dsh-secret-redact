@@ -1,0 +1,1197 @@
+# Redaction rules for dsh-secret-redact (conforms to RuleFile in src/contracts.ts).
+# Researched entries cite upstream sources; which deployments use each entry is tracked outside this repository.
+
+version: 1
+
+generic:
+  # Normalized snake_case leaf key names that unconditionally hold a credential.
+  # Note: generic ambiguous words (secret, key, token, auth, path, id, uuid) are intentionally omitted here.
+  keys:
+    - password
+    - passwd
+    - passphrase
+    - api_key
+    - api_token
+    - access_token
+    - refresh_token
+    - session_token
+    - client_secret
+    - app_secret
+    - secret_key
+    - secret_access_key
+    - private_key
+    - preshared_key
+    - pre_shared_key
+    - obfs_password
+    - ansible_password
+    - ansible_become_password
+    - ansible_become_pass
+    - ansible_ssh_pass
+    - oauth_token
+    - oauth_refresh_token
+    - jwt_secret
+    - jwt_key
+    - admin_token
+    - smtp_password
+    - sso_client_secret
+    - bearer_token
+    - webhook_secret
+    - hmac_secret
+    - tunnel_secret
+    - tunnel_token
+    - application_key
+
+  # Matched ONLY against upper-case environment variable names.
+  envSuffixes:
+    - _PASSWORD
+    - _PASSWD
+    - _PASS
+    - _SECRET
+    - _TOKEN
+    - _API_KEY
+    - _ACCESS_KEY
+    - _SECRET_KEY
+    - _PRIVATE_KEY
+    - _AUTH_KEY
+    - _CLIENT_SECRET
+    - _APP_SECRET
+    - _AUTH_TOKEN
+    - _BEARER_TOKEN
+    - _REFRESH_TOKEN
+    - _ACCESS_TOKEN
+    - _SESSION_TOKEN
+    - _ENCRYPTION_KEY
+    - _HMAC_SECRET
+    - _SSH_PASS
+    - _BECOME_PASSWORD
+    - _OBFS_PASSWORD
+    - _PRESHARED_KEY
+    - _PRE_SHARED_KEY
+    - _BOT_TOKEN
+
+  # Lower-case HTTP header names whose value is a credential.
+  headers:
+    - authorization
+    - proxy-authorization
+    - x-auth-token
+    - x-api-key
+    - x-api-token
+    - cf-access-client-secret
+    - cookie
+    - set-cookie
+    - x-access-token
+    - x-secret-key
+    - private-token
+
+  # Normalized query parameter names whose value is a credential.
+  # Excludes Feishu resource tokens (page_token, node_token, file_token, etc.).
+  queryParams:
+    - token
+    - access_token
+    - refresh_token
+    - api_key
+    - password
+    - secret
+    - client_secret
+    - auth_token
+    - session_token
+
+  # Command-bound CLI flags whose argument (or =value) is a credential.
+  cliFlags:
+    - command: curl
+      flags: [-H, --header, -u, --user, -U, --proxy-user]
+    - command: cloudflared
+      flags: [--token]
+    - command: redis-cli
+      flags: [-a, --pass]
+    - command: ssserver
+      flags: [-k, --password]
+    - command: sslocal
+      flags: [-k, --password]
+    - command: ss-server
+      flags: [-k, --password]
+    - command: docker
+      subcommand: login
+      flags: [-p, --password]
+    - command: podman
+      subcommand: login
+      flags: [-p, --password]
+    - command: skopeo
+      subcommand: login
+      flags: [-p, --password]
+    - command: tailscale
+      subcommand: up
+      flags: [--auth-key, --authkey]
+    - command: gcx
+      subcommand: login
+      flags: [--token]
+    - command: ipa-server-install
+      flags: [-p, --ds-password, -a, --admin-password]
+    - command: smbclient
+      flags: [-U, --user, --password]
+    - command: rabbitmq-server
+      flags: [-setcookie, --erlang-cookie]
+    - command: rabbitmqctl
+      flags: [--erlang-cookie]
+    - command: erl
+      flags: [-setcookie]
+    - command: siyuan
+      flags: [--accessAuthCode]
+
+software:
+  - id: siyuan
+    sources:
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/util/working.go#L399
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/model/conf.go#L307
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/sync.go#L46
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/api.go#L7
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/model/cookie_key.go#L70
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/repo.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/ai.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/oidc.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/secrets.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/publish.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/notebook_crypto.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/conf/box.go
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+      - url: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/model/mcpoauth/service.go#L26
+        version: c901a60323f3ad22867145f16ace0cface627b5a
+    paths:
+      - path: api.token
+        note: SiYuan HTTP API bearer token
+      - path: access_auth_code
+      - path: cookie_key
+      - path: user_data
+        note: Encrypted serialized user session payload
+      - path: mcp_oauth
+        note: Encrypted MCP OAuth authorization state
+      - path: repo.key
+        note: 32-byte AES repository encryption key (Base64)
+      - path: sync.s3.access_key
+      - path: sync.s3.secret_key
+      - path: sync.webdav.password
+      - path: ai.web.api_key
+      - path: ai.web.exa_api_key
+      - path: ai.embedding.api_key
+      - path: ai.rerank.api_key
+      - path: ai.decision.api_key
+      - path: ai.decision.profiles.*.api_key
+      - path: ai.providers[*].api_key
+      - path: ai.open_ai.api_key
+        note: Legacy v3.5.8 compatibility field
+      - path: oidc.client_secret
+      - path: secrets.items[*].value
+      - path: publish.auth.accounts[*].password
+      - path: notebook_crypto.history_keks[*]
+        note: Wrapped history key encryption keys
+      - path: box_crypt.wrapped_dek
+        note: Per-notebook <workspace>/data/<box>/.siyuan/conf.json wrapped DEK
+    envVars:
+      - SIYUAN_ACCESS_AUTH_CODE
+      - SIYUAN_OPENAI_API_KEY
+      - SIYUAN_OIDC_CLIENT_SECRET
+    cliFlags:
+      - command: siyuan
+        flags: [--accessAuthCode]
+    wholeFiles:
+      - ~/.config/siyuan/cookie.key
+      - "*/.config/siyuan/cookie.key"
+
+  - id: mihomo
+    sources:
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/config/config.go#L414
+        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/config/config.go#L410-L460
+        version: v1.19.31
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/listener/config/hysteria2.go#L12
+        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/adapter/outbound/hysteria2.go#L48
+        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/adapter/outbound/wireguard.go#L78
+        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/0455d0d28c526937380505153e65a843d8612e8/adapter/outbound/vmess.go#L58
+        version: 0455d0d28c526937380505153e65a843d8612e8
+      - url: https://github.com/MetaCubeX/mihomo/blob/v1.19.31/adapter/outbound/masque.go#L130-L151
+        version: v1.19.31
+      - url: https://wiki.metacubex.one/en/config/inbound/listeners/hysteria2/
+    paths:
+      - path: secret
+        note: Mihomo external controller API secret
+      - path: authentication[*]
+      - path: listeners[type=hysteria2].users.*
+        note: Key is username (not masked); value is password
+      - path: listeners[type=hysteria2].obfs_password
+      - path: listeners[type=hysteria2].realm_opts.token
+      - path: listeners[type=vmess].users[*].uuid
+      - path: listeners[type=vless].users[*].uuid
+      - path: listeners[type=shadowsocks].password
+      - path: listeners[type=wireguard].private_key
+      - path: listeners[*].ws_path
+        note: Treated as secret path in managed proxy deployments
+      - path: proxies[type=hysteria2].password
+      - path: proxies[type=hysteria2].obfs_password
+      - path: proxies[type=vmess].uuid
+      - path: proxies[type=vless].uuid
+      - path: proxies[type=ss].password
+      - path: proxies[type=shadowsocks].password
+      - path: proxies[type=trojan].password
+      - path: proxies[type=wireguard].private_key
+      - path: proxies[type=wireguard].peers[*].pre_shared_key
+      - path: proxies[type=masque].private_key
+      - path: proxies[*].ws_opts.path
+      - path: proxies[*].plugin_opts.path
+
+  - id: hysteria2
+    sources:
+      - url: https://v2.hysteria.network/docs/advanced/Full-Server-Config/
+      - url: https://github.com/apernet/hysteria/blob/master/app/cmd/server.go#L192-L204
+    paths:
+      - path: auth.password
+      - path: auth.userpass.*
+        note: Key is username; value is password
+      - path: obfs.salamander.password
+      - path: obfs.gecko.password
+      - path: traffic_stats.secret
+
+  - id: ss-rust
+    sources:
+      - url: https://github.com/shadowsocks/shadowsocks-rust#shadowsocks-2022
+    paths: []
+    cliFlags:
+      - command: ssserver
+        flags: [-k, --password]
+      - command: sslocal
+        flags: [-k, --password]
+      - command: ss-server
+        flags: [-k, --password]
+
+  - id: wireguard
+    sources:
+      - url: https://github.com/WireGuard/wireguard-tools/blob/master/src/config.c#L107
+    paths:
+      - path: interface.private_key
+      - path: peer.preshared_key
+
+  - id: cloudflare
+    sources:
+      - url: https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/
+    paths:
+      - path: provider.cloudflare.api_token
+      - path: resources[*].instances[*].attributes.client_secret
+      - path: registration_token
+        note: WARP registration token in .cloudflare/config.json
+    envVars:
+      - CLOUDFLARE_API_TOKEN
+      - TF_VAR_cloudflare_api_token
+
+  - id: cloudflared
+    sources:
+      - url: https://github.com/cloudflare/cloudflared/blob/master/connection/connection.go#L84
+      - url: https://github.com/cloudflare/cloudflared/blob/master/cmd/cloudflared/tunnel/subcommands.go#L801
+      - url: https://github.com/cloudflare/cloudflared/blob/master/credentials/origin_cert.go#L23
+      - url: https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/remote-tunnel-permissions/
+    paths:
+      - path: tunnel_secret
+        note: TunnelSecret in cloudflared tunnel credentials JSON
+    envVars:
+      - TUNNEL_TOKEN
+    cliFlags:
+      - command: cloudflared
+        flags: [--token]
+    wholeFiles:
+      - /etc/cloudflared/tunnel.token
+      - "*/cloudflared-token"
+      - "*/cloudflared/cert.pem"
+
+  - id: backblaze-b2
+    sources:
+      - url: https://www.backblaze.com/apidocs/b2-create-key
+    paths:
+      - path: application_key
+      - path: authorization_token
+    envVars:
+      - B2_ACCOUNT_KEY
+
+  - id: firecrawl
+    sources:
+      - url: https://github.com/firecrawl/firecrawl/blob/main/apps/api/src/config.ts#L37-L66
+      - url: https://docs.firecrawl.dev/api-reference/introduction
+    paths: []
+    envVars:
+      - BULL_AUTH_KEY
+      - BULL_AUTH_KEY_PREVIOUS
+      - OPENAI_API_KEY
+      - POSTGRES_PASSWORD
+      - PROXY_PASSWORD
+      - PARSE_UPLOAD_REF_SECRET
+      - SELF_HOSTED_WEBHOOK_HMAC_SECRET
+      - WIKIPEDIA_ENTERPRISE_PASSWORD
+      - TEST_API_KEY
+      - FIRECRAWL_API_KEY
+
+  - id: sub2api
+    sources:
+      - url: https://github.com/Wei-Shaw/sub2api/blob/main/deploy/config.example.yaml
+      - url: https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/service/api_key_service.go#L398
+    paths:
+      - path: database.password
+      - path: redis.password
+      - path: jwt.secret
+      - path: totp.encryption_key
+      - path: linuxdo_connect.client_secret
+      - path: oidc_connect.client_secret
+      - path: default.admin_password
+      - path: gemini.oauth.client_secret
+      - path: image_storage.secret_access_key
+    envVars:
+      - POSTGRES_PASSWORD
+      - REDIS_PASSWORD
+      - ADMIN_PASSWORD
+      - JWT_SECRET
+      - TOTP_ENCRYPTION_KEY
+      - GEMINI_OAUTH_CLIENT_SECRET
+      - UPDATE_GITHUB_TOKEN
+
+  - id: redis
+    sources:
+      - url: https://github.com/redis/redis/blob/unstable/redis.conf
+    paths:
+      - path: requirepass
+      - path: masterauth
+    envVars:
+      - REDISCLI_AUTH
+    cliFlags:
+      - command: redis-cli
+        flags: [-a, --pass]
+
+  - id: postgres
+    sources:
+      - url: https://github.com/docker-library/postgres/blob/master/docker-entrypoint.sh#L235
+      - url: https://www.postgresql.org/docs/current/libpq-pgpass.html
+    paths:
+      - path: rolpassword
+    envVars:
+      - POSTGRES_PASSWORD
+      - PGPASSWORD
+    wholeFiles:
+      - ~/.pgpass
+      - "*/.pgpass"
+
+  - id: rabbitmq
+    sources:
+      - url: https://github.com/rabbitmq/rabbitmq-server/blob/main/deps/rabbit/priv/schema/rabbit.schema#L655-L751
+      - url: https://github.com/docker-library/docs/blob/master/rabbitmq/README.md
+    paths:
+      - path: default_pass
+      - path: default_users.*.pass
+      - path: default_users.*.password
+      - path: anonymous_login_pass
+      - path: users[*].password_hash
+    envVars:
+      - RABBITMQ_DEFAULT_PASS
+      - RABBITMQ_ERLANG_COOKIE
+    cliFlags:
+      - command: rabbitmq-server
+        flags: [-setcookie, --erlang-cookie]
+      - command: rabbitmqctl
+        flags: [--erlang-cookie]
+      - command: erl
+        flags: [-setcookie]
+    wholeFiles:
+      - ~/.erlang.cookie
+      - "*/.erlang.cookie"
+
+  - id: grafana
+    sources:
+      - url: https://github.com/grafana/grafana/blob/main/conf/defaults.ini
+    paths:
+      - path: database.password
+      - path: security.admin_password
+      - path: security.secret_key
+      - path: smtp.password
+      - path: auth.*.client_secret
+      - path: metrics.basic_auth_password
+      - path: external_image_storage.s3.secret_key
+      - path: external_image_storage.webdav.password
+      - path: unified_alerting.ha_redis_password
+      - path: unified_alerting.ha_redis_sentinel_password
+      - path: snapshots.external_snapshot_token
+      - path: remote.alertmanager.password
+      - path: secrets_manager.encryption.secret_key.v1.secret_key
+      - path: datasources[*].secure_json_data.password
+      - path: datasources[*].secure_json_data.basic_auth_password
+    envVars:
+      - GF_SMTP_PASSWORD
+      - GF_SECURITY_ADMIN_PASSWORD
+      - GF_SECURITY_SECRET_KEY
+
+  - id: grafana-gcx
+    sources:
+      - url: https://github.com/grafana/gcx/blob/main/internal/config/types.go#L41-L68
+      - url: https://github.com/grafana/gcx/blob/main/docs/sources/authentication.md
+    paths:
+      - path: contexts.*.grafana.password
+      - path: contexts.*.grafana.token
+      - path: contexts.*.grafana.oauth_token
+      - path: contexts.*.grafana.oauth_refresh_token
+      - path: stacks.*.grafana.password
+      - path: stacks.*.grafana.token
+      - path: stacks.*.grafana.oauth_token
+      - path: stacks.*.grafana.oauth_refresh_token
+      - path: cloud.*.token
+      - path: cloud.*.oauth_token
+    envVars:
+      - GRAFANA_TOKEN
+      - GRAFANA_CLOUD_TOKEN
+      - GRAFANA_PASSWORD
+    cliFlags:
+      - command: gcx
+        subcommand: login
+        flags: [--token]
+
+  - id: prometheus
+    sources:
+      - url: https://github.com/prometheus/common/blob/main/config/http_config.go#L139-L344
+      - url: https://github.com/prometheus/exporter-toolkit/blob/master/web/tls_config.go#L43-L65
+    paths:
+      - path: scrape_configs[*].basic_auth.password
+      - path: scrape_configs[*].authorization.credentials
+      - path: scrape_configs[*].bearer_token
+      - path: scrape_configs[*].oauth2.client_secret
+      - path: scrape_configs[*].tls_config.key
+      - path: remote_write[*].basic_auth.password
+      - path: remote_write[*].authorization.credentials
+      - path: remote_write[*].bearer_token
+      - path: remote_write[*].oauth2.client_secret
+      - path: remote_write[*].tls_config.key
+      - path: remote_read[*].basic_auth.password
+      - path: remote_read[*].authorization.credentials
+      - path: remote_read[*].bearer_token
+      - path: remote_read[*].oauth2.client_secret
+      - path: remote_read[*].tls_config.key
+      - path: alerting.alertmanagers[*].basic_auth.password
+      - path: alerting.alertmanagers[*].authorization.credentials
+      - path: alerting.alertmanagers[*].bearer_token
+      - path: alerting.alertmanagers[*].oauth2.client_secret
+      - path: alerting.alertmanagers[*].tls_config.key
+      - path: basic_auth_users.*
+      - path: tls_server_config.key
+
+  - id: idrac-exporter
+    sources:
+      - url: https://github.com/mrlhansen/idrac_exporter/blob/master/sample-config.yml
+    paths:
+      - path: hosts.*.password
+      - path: groups.*.password
+      - path: hosts.*.encoded
+        note: Base64-encoded credentials
+      - path: groups.*.encoded
+
+  - id: openlist
+    sources:
+      - url: https://github.com/OpenListTeam/OpenList/blob/main/internal/conf/config.go#L118
+      - url: https://github.com/OpenListTeam/OpenList/blob/main/drivers/s3/meta.go#L10
+      - url: https://github.com/OpenListTeam/OpenList/blob/main/internal/model/user.go#L44
+    paths:
+      - path: jwt_secret
+      - path: database.password
+      - path: pwd_hash
+      - path: otp_secret
+    envVars:
+      - JWT_SECRET
+      - DB_PASS
+
+  - id: vaultwarden
+    sources:
+      - url: https://github.com/dani-garcia/vaultwarden/blob/main/src/config.rs
+    paths:
+      - path: admin_token
+      - path: smtp_password
+      - path: sso_client_secret
+      - path: yubico_secret_key
+      - path: hibp_api_key
+    envVars:
+      - YUBICO_SECRET_KEY
+      - HIBP_API_KEY
+
+  - id: rustdesk-server
+    sources:
+      - url: https://github.com/rustdesk/rustdesk-server/blob/master/src/common.rs#L350
+    paths: []
+    wholeFiles:
+      - "*/id_ed25519"
+
+  - id: qbittorrent
+    sources:
+      - url: https://github.com/qbittorrent/qBittorrent/blob/master/src/base/utils/password.cpp#L93
+    paths:
+      - path: web_ui.password_pbkdf2
+      - path: locking.password_pbkdf2
+      - path: preferences.mail_notification.password
+      - path: preferences.dyn_dns.password
+
+  - id: restic
+    sources:
+      - url: https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html
+    paths: []
+    envVars:
+      - RESTIC_PASSWORD
+      - B2_ACCOUNT_KEY
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+
+  - id: rclone
+    sources:
+      - url: https://github.com/rclone/rclone/blob/master/fs/config/obscure/obscure.go#L50
+    paths:
+      - path: "[type=b2].key"
+      - path: "[type=webdav].pass"
+      - path: "[type=s3].secret_access_key"
+      - path: "[type=s3].access_key_id"
+      - path: "[type=s3].session_token"
+      - path: "*.token.access_token"
+      - path: "*.token.refresh_token"
+    envVars:
+      - RCLONE_CONFIG_PASS
+
+  - id: obrecord
+    sources:
+      - url: https://www.backblaze.com/apidocs/b2-create-key
+    paths:
+      - path: application_key
+
+  - id: claude-responses-gateway
+    sources:
+      - url: https://github.com/TTTPOB/claude-responses-gateway#readme
+    paths:
+      - path: claude_ai_oauth.access_token
+      - path: claude_ai_oauth.refresh_token
+    envVars:
+      - CLAUDE_GATEWAY_API_KEY
+      - CLAUDE_GATEWAY_OAUTH_TOKEN
+
+  - id: adguard-home
+    sources:
+      - url: https://github.com/AdguardTeam/AdGuardHome/wiki/Configuration
+    paths:
+      - path: users[*].password
+      - path: tls.private_key
+
+  - id: stalwart
+    sources:
+      - url: https://stalw.art/docs/install/platform/docker/
+        version: v1
+      - url: https://www.stalw.art/docs/ref/object/bootstrap/
+        version: v1
+    paths:
+      - path: secret_key.value
+    envVars:
+      - STALWART_RECOVERY_ADMIN
+
+  - id: tailscale
+    sources:
+      - url: https://github.com/tailscale/tailscale/blob/main/types/key/machine.go#L17
+      - url: https://github.com/tailscale/tailscale/blob/main/types/key/node.go#L21
+      - url: https://github.com/tailscale/tailscale/blob/main/types/key/tl.go#L16-L80
+      - url: https://github.com/tailscale/tailscale/blob/main/ipn/prefs.go#L336-L342
+      - url: https://github.com/tailscale/tailscale/blob/main/types/persist/persist.go#L20-L34
+    paths:
+      - path: config.private_node_key
+      - path: config.old_private_node_key
+      - path: config.network_lock_key
+    cliFlags:
+      - command: tailscale
+        subcommand: up
+        flags: [--auth-key, --authkey]
+
+  - id: feishu-lark-cli
+    sources:
+      - url: https://open.feishu.cn/document/server-docs/authentication-management/access-token/tenant_access_token_internal
+      - url: https://github.com/larksuite/cli/blob/main/skills/lark-shared/references/lark-shared-identity-and-permissions.md
+    paths:
+      - path: app_secret
+      - path: tenant_access_token
+      - path: app_access_token
+      - path: encrypt_key
+      - path: verification_token
+    envVars:
+      - LARKSUITE_CLI_TENANT_ACCESS_TOKEN
+
+  - id: lab-purchase
+    sources:
+      - url: https://github.com/TTTPOB/lilab-ops
+    paths:
+      - path: code_verifier
+
+  - id: lab-agent-dsh
+    sources:
+      - url: https://github.com/TTTPOB/lilab-ops
+    paths: []
+    envVars:
+      - KLAUDE_OPENAI_API_KEY
+      - OPENAI_API_KEY
+      - ANTHROPIC_API_KEY
+
+  - id: github
+    sources:
+      - url: https://cli.github.com/manual/gh_help_environment
+      - url: https://github.blog/engineering/platform-security/behind-githubs-new-authentication-token-formats/
+      - url: https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header/
+    paths:
+      - path: "*.oauth_token"
+    envVars:
+      - GH_TOKEN
+      - GITHUB_TOKEN
+      - GH_ENTERPRISE_TOKEN
+      - GITHUB_ENTERPRISE_TOKEN
+
+  - id: aws
+    sources:
+      - url: https://docs.aws.amazon.com/sdkref/latest/guide/feature-static-credentials.html
+    paths:
+      - path: provider.aws.access_key
+      - path: provider.aws.secret_key
+      - path: provider.aws.token
+    envVars:
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+
+  - id: vultr
+    sources:
+      - url: https://www.vultr.com/api/
+    paths:
+      - path: provider.vultr.api_key
+    envVars:
+      - VULTR_API_KEY
+
+  - id: sops-age
+    sources:
+      - url: https://getsops.io/docs/
+    paths: []
+    envVars:
+      - SOPS_AGE_KEY
+      - AGE_PRIV_KEY
+
+  - id: ansible
+    sources:
+      - url: https://github.com/ansible/ansible/blob/devel/lib/ansible/config/base.yml
+    # Inventory variables nest under group/host keys, so they live in generic.keys.
+    paths: []
+    envVars:
+      - ANSIBLE_BECOME_PASSWORD
+
+  - id: terraform
+    sources:
+      - url: https://developer.hashicorp.com/terraform/cli/config/config-file#credentials-1
+    paths:
+      - path: credentials.*.token
+
+  - id: home-assistant
+    sources:
+      - url: https://github.com/home-assistant/core/blob/dev/homeassistant/auth/auth_store.py#L616
+    paths:
+      - path: data.refresh_tokens[*].token
+      - path: data.jwt_key
+    envVars:
+      - HA_TOKEN
+
+  - id: esphome
+    sources:
+      - url: https://esphome.io/components/api/#configuration-variables
+      - url: https://esphome.io/components/ota/esphome/
+    paths:
+      - path: api.encryption.key
+      - path: ota[*].password
+      - path: wifi.password
+      - path: wifi.ap.password
+
+  - id: deepseek-api
+    sources:
+      - url: https://api-docs.deepseek.com/
+    paths: []
+    envVars:
+      - DS_KEY
+      - DEEPSEEK_API_KEY
+
+  - id: nginx
+    sources:
+      - url: https://nginx.org/en/docs/http/ngx_http_auth_basic_module.html
+    paths: []
+
+  - id: openssh
+    sources:
+      - url: https://man.openbsd.org/ssh_config#IdentityFile
+    paths: []
+    wholeFiles:
+      - ~/.ssh/id_rsa
+      - ~/.ssh/id_ed25519
+      - ~/.ssh/id_ecdsa
+      - ~/.ssh/id_dsa
+
+  - id: podman-docker-auth
+    sources:
+      - url: https://github.com/docker/cli/blob/master/cli/config/types/authconfig.go
+      - url: https://github.com/containers/image/blob/main/docs/containers-auth.json.5.md
+    paths:
+      - path: auths.*.auth
+      - path: auths.*.password
+      - path: auths.*.identitytoken
+      - path: auths.*.registrytoken
+    cliFlags:
+      - command: docker
+        subcommand: login
+        flags: [-p, --password]
+      - command: podman
+        subcommand: login
+        flags: [-p, --password]
+      - command: skopeo
+        subcommand: login
+        flags: [-p, --password]
+
+  - id: freeipa
+    sources:
+      - url: https://github.com/freeipa/freeipa/blob/master/ipaserver/install/ipa_server_install.py#L16-L27
+      - url: https://web.mit.edu/kerberos/krb5-latest/doc/basic/keytab_def.html
+    paths: []
+    cliFlags:
+      - command: ipa-server-install
+        flags: [-p, --ds-password, -a, --admin-password]
+
+  - id: sssd
+    sources:
+      - url: https://github.com/SSSD/sssd/blob/master/src/man/sssd-ldap.5.xml#L313-L348
+    paths:
+      - path: "*.ldap_default_authtok"
+
+  - id: samba
+    sources:
+      - url: https://www.samba.org/samba/docs/current/man-html/smbclient.1.html
+    paths: []
+    cliFlags:
+      - command: smbclient
+        flags: [-U, --user, --password]
+
+  - id: xpra
+    sources:
+      - url: https://github.com/Xpra-org/xpra/blob/master/docs/Usage/Authentication.md
+    paths: []
+
+  - id: xrdp
+    sources:
+      - url: https://github.com/neutrinolabs/xrdp/blob/devel/xrdp/xrdp.ini.in
+    paths: []
+
+  - id: nut
+    sources:
+      - url: https://github.com/networkupstools/nut/blob/master/docs/man/upsd.users.txt#L50-L75
+      - url: https://github.com/networkupstools/nut/blob/master/docs/man/upsmon.conf.txt#L124
+    paths: []
+
+  - id: tplink-router
+    sources:
+      - url: https://github.com/TTTPOB/lilab-ops
+    paths:
+      - path: stok
+    envVars:
+      - TPLINK_ROUTER_PASSWORD
+
+  - id: mlnx-os
+    sources:
+      - url: https://docs.nvidia.com/networking/display/mlnxosv3113010
+    paths: []
+
+  - id: h3c-comware
+    sources:
+      - url: https://www.h3c.com/en/Support/Resource_Center/EN/Home/Switches/00-Public/Technical_Documents/
+    paths: []
+
+  - id: jupyter-server
+    sources:
+      - url: https://github.com/jupyter-server/jupyter_server/blob/main/jupyter_server/auth/identity.py#L209-L224
+    paths:
+      - path: identity_provider.token
+      - path: password_identity_provider.hashed_password
+      - path: server_app.token
+      - path: server_app.password
+    envVars:
+      - JUPYTER_TOKEN
+
+  - id: cups
+    sources:
+      - url: https://www.cups.org/doc/man-cupsd.conf.html
+    paths: []
+
+  - id: loon
+    sources:
+      - url: https://nsloon.app/docs/Node/subscription/
+      - url: https://nsloon.bid/en/document/node
+    paths: []
+
+  # Pending software (discovered in ops / lilab-ops; credential schemas still to be researched).
+  - id: academic-source
+    sources: []
+    paths: []
+    pending: true
+
+  - id: agy-gateway
+    sources: []
+    paths: []
+    pending: true
+
+  - id: auth-thu
+    sources: []
+    paths: []
+    pending: true
+
+  - id: bili4k
+    sources: []
+    paths: []
+    pending: true
+
+  - id: chromium-cdp
+    sources: []
+    paths: []
+    pending: true
+
+  - id: camoufox
+    sources:
+      - url: https://camoufox.com/python/usage/
+    paths: []
+    pending: true
+
+  - id: playwright
+    sources:
+      - url: https://playwright.dev/docs/auth
+    paths: []
+    pending: true
+
+  - id: office-cdp-helper
+    sources: []
+    paths: []
+    pending: true
+
+  - id: zotero-mcp
+    sources: []
+    paths: []
+    pending: true
+
+  - id: dsh-quota
+    sources: []
+    paths: []
+    pending: true
+
+  - id: qwen-embedding
+    sources: []
+    paths: []
+    pending: true
+
+  - id: voice-assistant
+    sources: []
+    paths: []
+    pending: true
+
+  - id: obrecord-pull
+    sources: []
+    paths: []
+    pending: true
+
+  - id: ha-watchdog
+    sources: []
+    paths: []
+    pending: true
+
+  - id: sms-forward
+    sources: []
+    paths: []
+    pending: true
+
+  - id: meeting-room
+    sources: []
+    paths: []
+    pending: true
+
+  - id: lilab-mp50-web
+    sources: []
+    paths: []
+    pending: true
+
+  - id: dsh
+    sources: []
+    paths: []
+    pending: true
+
+  - id: hermes
+    sources: []
+    paths: []
+    pending: true
+
+  - id: funasr-sensevoice
+    sources: []
+    paths: []
+    pending: true
+
+  - id: dufs
+    sources: []
+    paths: []
+    pending: true
+
+  - id: cloudflare-workers
+    sources: []
+    paths: []
+    pending: true
+
+  - id: fail2ban
+    sources: []
+    paths: []
+    pending: true
+
+  - id: modemmanager
+    sources: []
+    paths: []
+    pending: true
+
+  - id: pm2
+    sources: []
+    paths: []
+    pending: true
+
+# Custom formats not covered by pinned gitleaks rules.
+formats:
+  - id: cloudflare-user-api-token
+    pattern: "\\b(cfut_[A-Za-z0-9_-]{40,})\\b"
+    secretGroup: 1
+    keywords: [cfut_]
+    source: https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/
+
+  - id: cloudflare-account-api-token
+    pattern: "\\b(cfat_[A-Za-z0-9_-]{40,})\\b"
+    secretGroup: 1
+    keywords: [cfat_]
+    source: https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/
+
+  - id: cloudflare-global-api-key-v2
+    pattern: "\\b(cfk_[A-Za-z0-9_-]{40,})\\b"
+    secretGroup: 1
+    keywords: [cfk_]
+    source: https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/
+
+  - id: cloudflare-access-client-secret
+    pattern: "\\b(cfast_[A-Za-z0-9_-]{40,})\\b"
+    secretGroup: 1
+    keywords: [cfast_]
+    source: https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/
+
+  - id: cloudflared-tunnel-token
+    pattern: "(?:^|[^A-Za-z0-9+/=])(eyJhIjoi[A-Za-z0-9+/]+={0,2})(?=$|[^A-Za-z0-9+/=])"
+    secretGroup: 1
+    keywords: [eyjhijoi]
+    validate: cloudflared-tunnel-token
+    source: https://github.com/cloudflare/cloudflared/blob/master/connection/connection.go#L84
+
+  - id: cloudflared-argo-tunnel-token-pem
+    pattern: "-----BEGIN ARGO TUNNEL TOKEN-----\\s+[A-Za-z0-9+/=\\r\\n]+-----END ARGO TUNNEL TOKEN-----"
+    keywords: [begin argo tunnel token]
+    source: https://github.com/cloudflare/cloudflared/blob/master/credentials/origin_cert.go#L23
+
+  - id: tailscale-privkey
+    pattern: "\\b(privkey:[0-9a-f]{64})\\b"
+    secretGroup: 1
+    keywords: ["privkey:"]
+    source: https://github.com/tailscale/tailscale/blob/main/types/key/machine.go#L17
+
+  - id: tailscale-nlpriv
+    pattern: "\\b(nlpriv:[0-9a-f]{128})\\b"
+    secretGroup: 1
+    keywords: ["nlpriv:"]
+    source: https://github.com/tailscale/tailscale/blob/main/types/key/tl.go#L16-L80
+
+  - id: github-app-installation-token-v2
+    pattern: "\\b(ghs_(?:[A-Za-z0-9_-]+_eyJ[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|[A-Za-z0-9_.-]{35,}[A-Za-z0-9_-]))\\b"
+    secretGroup: 1
+    entropy: 3
+    keywords: [ghs_]
+    source: https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header/
+
+  - id: siyuan-mcp-oauth-token
+    pattern: "(?:^|[^A-Za-z0-9_-])(sy-mcp-[ar]\\.[A-Za-z0-9_-]{43})(?=$|[^A-Za-z0-9_-])"
+    secretGroup: 1
+    keywords: [sy-mcp-]
+    source: https://github.com/siyuan-note/siyuan/blob/c901a60323f3ad22867145f16ace0cface627b5a/kernel/model/mcpoauth/service.go#L26
+
+  - id: sub2api-api-key
+    pattern: "\\b(sk-[0-9a-f]{64})\\b"
+    secretGroup: 1
+    requireContext: [sub2api, x-api-key, authorization, bearer, api_key, apikey]
+    source: https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/service/api_key_service.go#L398
+
+  - id: firecrawl-api-key
+    pattern: "\\b(fc-[A-Za-z0-9_-]{8,})\\b"
+    secretGroup: 1
+    requireContext: [firecrawl, firecrawl_api_key, authorization, bearer]
+    source: https://docs.firecrawl.dev/api-reference/introduction
+
+notSecret:
+  # Normalized snake_case key names never treated as credentials.
+  keys:
+    # Public keys, recipients, fingerprints
+    - public_key
+    - ssh_public_key
+    - server_public_key
+    - authorized_keys
+    - known_hosts
+    - fingerprint
+    - key_type
+    # Identifiers (not standalone credentials)
+    - app_id
+    - client_id
+    - application_key_id
+    - account_tag
+    - tunnel_id
+    - bucket_id
+    - session_id
+    - access_id
+    - user_id
+    - workspace_id
+    - node_id
+    - instance_id
+    # File path references and URLs (not the secret value itself)
+    - token_file
+    - password_file
+    - key_file
+    - private_key_path
+    - private_key_file
+    - credentials_file
+    - auth_basic_user_file
+    - ssl_certificate_key
+    - identity_file
+    - host_key
+    - vault_password_file
+    - ansible_ssh_private_key_file
+    - sops_age_key_file
+    - sops_age_ssh_private_key_file
+    - registry_auth_file
+    - postgres_password_file
+    - tunnel_token_file
+    - restic_password_file
+    - ldap_tls_key
+    - ldap_krb5_keytab
+    - tls_key_file
+    - bearer_token_file
+    - ca_file
+    - cert_file
+    - lab_purchase_api_token_file
+    - lab_purchase_ldap_password_file
+    - lab_purchase_web_feishu_app_secret_file
+    - lab_purchase_recognizer_token_file
+    - token_url
+    - auth_url
+    - token_endpoint
+    # Digests, hashes, salts, nonces, and token metadata
+    - key_sha256
+    - token_hash
+    - sha256
+    - checksum
+    - salt
+    - nonce
+    - expiry
+    - expires_at
+    - expires_in
+    - scope
+    - scopes
+    # Feishu resource and pagination identifiers
+    - page_token
+    - node_token
+    - obj_token
+    - docx_token
+    - block_token
+    - wiki_token
+    - file_token
+    - parent_node_token
+    - document_token
+    - spreadsheet_token
+    - folder_token
+    # Non-secret enums, booleans, and counts
+    - bull_auth_key_path_routes
+    - ldap_default_authtok_type
+    - auth_type
+    - token_count
+    - tokenizer
+
+  # Formats statistical detection must skip.
+  formats:
+    - id: git-sha1
+      pattern: "\\b[0-9a-fA-F]{40}\\b"
+    - id: sha256-digest
+      pattern: "@?sha256:[0-9a-fA-F]{64}\\b"
+    - id: npm-sha512-integrity
+      pattern: "sha512-[A-Za-z0-9+/]{86}={0,2}"
+    - id: age-recipient
+      pattern: "\\bage1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\\b"
+    - id: tailscale-public-key
+      pattern: "\\b(?:mkey|nodekey|discokey|tlpub):[0-9a-f]{64}\\b|\\bnlpub:[0-9a-f]{64,128}\\b"
+    - id: sops-encrypted-value
+      pattern: "ENC\\[AES256_GCM,[^\\]]+\\]"
+    - id: npm-scoped-package
+      pattern: "(?<![A-Za-z0-9._%+~-])@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*"
+    - id: pnpm-peer-version
+      pattern: "\\b\\d+\\.\\d+\\.\\d+[-+.0-9A-Za-z]*\\([^\\s'\"]*"
+
+noSecrets:
+  - software: nfs
+    reason: Uses krb5 mode / keytab path references; /etc/exports has no shared password field.
+  - software: sqlite
+    reason: File-based SQLite databases have no engine-level connection password.
+  - software: node_blender
+    reason: Local Blender installation and rendering runtime with no application-level credentials.
+  - software: luxcore
+    reason: Local renderer without application-level credentials.
+  - software: virtualgl
+    reason: Local 3D display acceleration with no application-level credentials.
+  - software: smart-prom
+    reason: SMART disk telemetry collector without application-level credentials.
+  - software: net_monitor
+    reason: Local packet and ARP capture rotation service without application-level credentials.
+  - software: ledmon_workaround
+    reason: Systemd MemoryMax drop-in for ledmon memory leak; no credentials.
+  - software: nas_log_tuning
+    reason: Systemd quadlet drop-in lowering Grafana log level; no credentials.
+  - software: node_baseline
+    reason: Host baseline (sshd log level and OS packages); no application-level credentials.
+  - software: vps_baseline
+    reason: Host baseline (zram, fail2ban jail, SSH password-auth disable); no application-level credentials.
+  - software: hermes_network
+    reason: Systemd-networkd DHCP and container DNS config only; no credentials.
+  - software: lilab-ups-driver
+    reason: NUT local USB UPS driver / tmpfiles setup without credentials (NUT auth lives in ups_monitoring).
+  - software: lilab-ups-prom
+    reason: Local NUT Prometheus textfile collector without credentials.
+  - software: mdadm
+    reason: Linux software RAID utility with no application-level credentials.
+  - software: openzfs
+    reason: ZFS filesystem tooling with no application-level credentials.
+  - software: btrfs
+    reason: Btrfs filesystem tooling with no application-level credentials.
+  - software: nftables
+    reason: Kernel packet filtering rules with no application-level credentials.
+  - software: nft
+    reason: nftables CLI binary loading local firewall rules; no credentials.
+  - software: iproute
+    reason: Linux routing and tproxy setup with no application-level credentials.
+  - software: systemd
+    reason: Service manager; LoadCredential references paths rather than inline secrets.
+  - software: typst
+    reason: Document typesetting compiler with no application-level credentials.
+  - software: printer-drivers
+    reason: Local CUPS/DYMO printer driver setup without application-level credentials.

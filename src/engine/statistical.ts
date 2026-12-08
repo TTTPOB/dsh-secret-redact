@@ -1,0 +1,767 @@
+import { getEncoding } from 'js-tiktoken';
+import type { Tiktoken } from 'js-tiktoken';
+import { HANDLE_PATTERN } from '../contracts.ts';
+import type { StatisticalOptions } from '../contracts.ts';
+import { normalizeKey } from './rules.ts';
+import type { CompiledRules } from './rules.ts';
+
+let cachedEncoder: Tiktoken | null = null;
+const tokenLengthCache = new Map<string, number>();
+
+export function getCl100kTokenCount(text: string): number {
+  const cached = tokenLengthCache.get(text);
+  if (cached !== undefined) return cached;
+  if (!cachedEncoder) {
+    cachedEncoder = getEncoding('cl100k_base');
+  }
+  const len = cachedEncoder.encode(text).length;
+  if (tokenLengthCache.size >= 8192) {
+    tokenLengthCache.clear();
+  }
+  tokenLengthCache.set(text, len);
+  return len;
+}
+
+export interface StatHit {
+  start: number;
+  end: number;
+  value: string;
+  layer: 'statistical' | 'field';
+  ruleId: string;
+}
+
+export interface Span {
+  start: number;
+  end: number;
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_SPAN_RE =
+  /(?<![0-9a-zA-Z])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-zA-Z])/gi;
+const GIT_SHA1_RE = /^[0-9a-f]{40}$/i;
+const SHA256_DIGEST_RE = /^@?sha256:[0-9a-f]{64}$/i;
+const SHA512_INTEGRITY_RE = /^sha512-[A-Za-z0-9+/]+=*$/i;
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
+const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
+export const PLACEHOLDER_RE =
+  /^(?:<[A-Z][A-Z0-9_]*>|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{\s*[A-Za-z0-9_.-]+\s*\}\})$/;
+const PLACEHOLDER_SPAN_RE =
+  /(?:<[A-Z][A-Z0-9_]*>|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{\s*[A-Za-z0-9_.-]+\s*\}\})/g;
+const PLACEHOLDER_BEFORE_RE = /[\s=:"'(\[{,;/]/;
+const PLACEHOLDER_AFTER_RE = /[\s"')\]},;&#/]/;
+
+const MEDIA_DATA_URI_RE =
+  /data:(?:image|audio|video|font|application\/octet-stream)\/[a-zA-Z0-9.+_-]+(?:;[a-zA-Z0-9.=_-]+)*;base64,[A-Za-z0-9+/=\r\n]+/gi;
+const DIGEST_SKIP_RE = /(?:@?sha256:[0-9a-fA-F]{64}|sha512-[A-Za-z0-9+/]+={0,2})/g;
+
+const SEMVER_RE = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const NAME_SEMVER_RE = /^[A-Za-z][A-Za-z0-9._-]*-v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const PKG_SEMVER_RE =
+  /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+@v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/i;
+const IMAGE_TAG_RE =
+  /^[a-z0-9._-]+(?:\/[a-z0-9._-]+)+:(?:v?\d[\d.a-zA-Z_-]*|latest|alpine|slim|dev|prod|rc\d*)$/;
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+const TIME_RE = /^\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?$/;
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5}|\/\d{1,2})?$/;
+const IPV6_RE =
+  /^(?:\[?(?:[0-9a-fA-F]{0,4}:){3,7}[0-9a-fA-F]{0,4}(?:\](?::\d{1,5})?|\/\d{1,3})?)$/;
+const MAC_RE = /^(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$/;
+const HOST_PORT_RE = /^[A-Za-z0-9][A-Za-z0-9.-]*:\d{1,5}$/;
+const HOST_IP_PORT_RE =
+  /^[A-Za-z0-9._-]+\/\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?$/;
+const SERVICE_USER_HOST_PORT_RE =
+  /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:\d{1,5}$/;
+const FQDN_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|edu|gov|io|dev|app|nl|de|uk|fr|cn|jp|ru|au|ca|br|it|es|pl|cz|se|no|fi|ch|at|be|dk|tw|hk|sg|kr|in|local|internal|lan)$/i;
+const SYSLOG_TAG_RE =
+  /^[a-zA-Z_][a-zA-Z0-9_.-]*(?:\[\d+\]|\([a-zA-Z0-9_:.,-]+\))$/;
+
+const FILE_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|ya?ml|toml|ini|conf|cfg|md|txt|log|css|scss|less|html|xml|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|so(?:\.\d+)*|dylib|dll|exe|py|go|rs|java|kt|c|cc|cpp|h|hpp|sh|bash|zsh|fish|ps1|lock|map|gz|bz2|xz|zip|tar|tgz|whl|deb|rpm|jar|pdf|db|sqlite)$/i;
+
+export function collectSkipSpans(
+  text: string,
+  notSecretFormats: { id: string; regex: RegExp }[],
+): Span[] {
+  const spans: Span[] = [];
+
+  MEDIA_DATA_URI_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = MEDIA_DATA_URI_RE.exec(text)) !== null) {
+    spans.push({ start: m.index, end: m.index + m[0].length });
+  }
+
+  DIGEST_SKIP_RE.lastIndex = 0;
+  while ((m = DIGEST_SKIP_RE.exec(text)) !== null) {
+    spans.push({ start: m.index, end: m.index + m[0].length });
+  }
+
+  for (const fmt of notSecretFormats) {
+    const rawFlags = fmt.regex.flags;
+    const flagsWithD = rawFlags.includes('d') ? rawFlags : rawFlags + 'd';
+    const re = new RegExp(fmt.regex.source, flagsWithD);
+    re.lastIndex = 0;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex++;
+        continue;
+      }
+      let s = m.index;
+      let e = m.index + m[0].length;
+      if (m.length > 1 && m.indices?.[1]) {
+        s = m.indices[1][0];
+        e = m.indices[1][1];
+        if (e < m.index + m[0].length && e > m.index) {
+          re.lastIndex = e;
+        }
+      }
+      spans.push({ start: s, end: e });
+    }
+  }
+
+  return spans;
+}
+
+export function overlapsAnySpan(start: number, end: number, spans: Span[]): boolean {
+  for (const s of spans) {
+    if (start < s.end && end > s.start) return true;
+  }
+  return false;
+}
+
+export function isCoveredByAnySpan(start: number, end: number, spans: Span[]): boolean {
+  for (const s of spans) {
+    if (s.start <= start && s.end >= end) return true;
+  }
+  return false;
+}
+
+export function collectPlaceholderSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  PLACEHOLDER_SPAN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PLACEHOLDER_SPAN_RE.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    const okBefore = start === 0 || PLACEHOLDER_BEFORE_RE.test(text[start - 1]);
+    const okAfter = end === text.length || PLACEHOLDER_AFTER_RE.test(text[end]);
+    if (okBefore && okAfter) {
+      spans.push({ start, end });
+    }
+  }
+  return spans;
+}
+
+export function scanUuids(text: string, skipSpans: Span[]): StatHit[] {
+  const hits: StatHit[] = [];
+  UUID_SPAN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = UUID_SPAN_RE.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[1].length;
+    if (!overlapsAnySpan(start, end, skipSpans)) {
+      hits.push({
+        start,
+        end,
+        value: m[1],
+        layer: 'statistical',
+        ruleId: 'statistical:uuid',
+      });
+    }
+  }
+  return hits;
+}
+
+function hasAtLeastNDistinctChars(s: string, minDistinct: number): boolean {
+  const seen = new Set<number>();
+  for (let i = 0; i < s.length; i++) {
+    seen.add(s.charCodeAt(i));
+    if (seen.size >= minDistinct) return true;
+  }
+  return false;
+}
+
+function isFilePathLike(s: string): boolean {
+  if (s.startsWith('./') || s.startsWith('../') || s.startsWith('~/')) {
+    return true;
+  }
+  if (/^[A-Za-z]:[/\\]/.test(s)) {
+    return true;
+  }
+  if (FILE_EXT_RE.test(s) && /^[A-Za-z0-9._@/+-]+$/.test(s)) {
+    return true;
+  }
+  if (s.includes('+') || s.endsWith('=')) {
+    // Base64 payloads frequently use '+' and trailing '='.
+    return false;
+  }
+  if (s.startsWith('/')) {
+    const parts = s.split('/').filter(Boolean);
+    if (parts.length >= 2) return true;
+    if (parts.length === 1 && FILE_EXT_RE.test(parts[0])) return true;
+    return false;
+  }
+  if (s.includes('/')) {
+    const parts = s.split('/').filter(Boolean);
+    if (parts.length >= 2 && FILE_EXT_RE.test(parts[parts.length - 1])) {
+      return true;
+    }
+    if (parts.length >= 3 && parts.every((p) => /^[A-Za-z0-9._@-]+$/.test(p))) {
+      return true;
+    }
+  }
+  if (FILE_EXT_RE.test(s) && /^[A-Za-z0-9._@+-]+$/.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+const KNOWN_DEV_CHUNKS = new Set([
+  'k8s', 's3', 'b2', 'v1', 'v2', 'v3', 'x86', '64', '32', 'utf8', 'sha1',
+  'sha256', 'sha512', 'md5', 'oauth2', 'http2', 'tls1', 'ipv4', 'ipv6',
+  'i18n', 'l10n', 'ec2', 'rds', 'sqs', 'sns', 'iam', 'cdn', 'jvm',
+]);
+
+function isDecomposableIdentifier(s: string): boolean {
+  if (!/^[A-Za-z0-9_.-]+$/.test(s)) return false;
+
+  // Split on delimiters first, then camelCase/acronym boundaries.
+  const rough = s.split(/[_.-]+/).filter(Boolean);
+  const parts: string[] = [];
+  for (const r of rough) {
+    const sub = r
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .split(' ')
+      .filter(Boolean);
+    parts.push(...sub);
+  }
+
+  if (parts.length < 2) return false;
+
+  let goodParts = 0;
+  let wordParts = 0;
+  let coveredChars = 0;
+  for (const p of parts) {
+    if (KNOWN_DEV_CHUNKS.has(p.toLowerCase())) {
+      goodParts++;
+      wordParts++;
+      coveredChars += p.length;
+      continue;
+    }
+    if (/^[A-Za-z]{2,}$/.test(p)) {
+      const tokCount = Math.min(
+        getCl100kTokenCount(p),
+        getCl100kTokenCount(' ' + p),
+      );
+      // Real English words or common dev abbreviations encode in 1 token (or 2 for long words).
+      if (tokCount === 1 || p.length / tokCount >= 3.0) {
+        goodParts++;
+        if (p.length >= 3) wordParts++;
+        coveredChars += p.length;
+      }
+      continue;
+    }
+    if (/^(?:\d{1,16}|[a-z])$/.test(p)) {
+      goodParts++;
+      coveredChars += p.length;
+    }
+  }
+
+  return goodParts === parts.length && wordParts >= 1 && coveredChars >= s.length * 0.65;
+}
+
+/**
+ * Evaluate a single candidate string under statistical rules.
+ * Returns null if skipped, or `{ ruleId }` if it should be masked.
+ */
+export function evaluateStatisticalCandidate(
+  candidate: string,
+  options: {
+    isAssignmentRhs: boolean;
+    statsOpts: StatisticalOptions;
+    notSecretFormats: { id: string; regex: RegExp }[];
+  },
+): { ruleId: string } | null {
+  if (candidate.length === 0) return null;
+  if (!PRINTABLE_ASCII_RE.test(candidate)) return null;
+  if (HANDLE_EXACT_RE.test(candidate)) return null;
+  if (PLACEHOLDER_RE.test(candidate)) return null;
+
+  if (UUID_RE.test(candidate)) {
+    return { ruleId: 'statistical:uuid' };
+  }
+
+  if (candidate.length < options.statsOpts.minLength) return null;
+
+  if (
+    GIT_SHA1_RE.test(candidate) ||
+    SHA256_DIGEST_RE.test(candidate) ||
+    SHA512_INTEGRITY_RE.test(candidate)
+  ) {
+    return null;
+  }
+
+  for (const fmt of options.notSecretFormats) {
+    const re = new RegExp(`^(?:${fmt.regex.source})$`, fmt.regex.flags.replace(/g/g, ''));
+    if (re.test(candidate)) return null;
+  }
+
+  if (!hasAtLeastNDistinctChars(candidate, 3)) return null;
+
+  if (
+    SEMVER_RE.test(candidate) ||
+    NAME_SEMVER_RE.test(candidate) ||
+    PKG_SEMVER_RE.test(candidate) ||
+    IMAGE_TAG_RE.test(candidate) ||
+    ISO_DATE_RE.test(candidate) ||
+    TIME_RE.test(candidate) ||
+    IPV4_RE.test(candidate) ||
+    IPV6_RE.test(candidate) ||
+    MAC_RE.test(candidate) ||
+    FQDN_RE.test(candidate)
+  ) {
+    return null;
+  }
+
+  if (!options.isAssignmentRhs) {
+    if (
+      HOST_PORT_RE.test(candidate) ||
+      HOST_IP_PORT_RE.test(candidate) ||
+      SERVICE_USER_HOST_PORT_RE.test(candidate) ||
+      SYSLOG_TAG_RE.test(candidate)
+    ) {
+      return null;
+    }
+    if (isFilePathLike(candidate)) return null;
+    if (isDecomposableIdentifier(candidate)) return null;
+  }
+
+  const tokens = getCl100kTokenCount(candidate);
+  const charsPerToken = candidate.length / tokens;
+  if (charsPerToken <= options.statsOpts.maxCharsPerToken) {
+    return { ruleId: 'statistical:bpe-te' };
+  }
+
+  return null;
+}
+
+const URL_RE =
+  /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^\s"'<>`)\]]*\[[0-9a-fA-F:.%]+\][^\s"'<>`)\]]*|[^\s"'<>`)\]]+)/g;
+
+function trimUrlTrailingPunct(text: string, start: number, end: number): number {
+  let e = end;
+  while (e > start) {
+    const ch = text[e - 1];
+    if (ch === '.' || ch === ',' || ch === ';' || ch === ':') {
+      e--;
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+/**
+ * Scan URLs inside `text` for userinfo passwords, credential query params,
+ * and statistical URL path/query candidates.
+ */
+export function scanUrls(
+  text: string,
+  compiledRules: CompiledRules,
+  statsOpts: StatisticalOptions,
+  skipSpans: Span[],
+): { hits: StatHit[]; urlRanges: Span[] } {
+  const hits: StatHit[] = [];
+  const urlRanges: Span[] = [];
+  const re = new RegExp(URL_RE.source, 'g');
+  let m: RegExpExecArray | null;
+
+  while ((m = re.exec(text)) !== null) {
+    const urlStart = m.index;
+    const urlEnd = trimUrlTrailingPunct(text, urlStart, urlStart + m[0].length);
+    if (urlEnd <= urlStart) continue;
+    if (overlapsAnySpan(urlStart, urlEnd, skipSpans)) continue;
+
+    urlRanges.push({ start: urlStart, end: urlEnd });
+
+    const schemeSep = text.indexOf('://', urlStart);
+    if (schemeSep === -1 || schemeSep + 3 >= urlEnd) continue;
+    const authStart = schemeSep + 3;
+
+    // Locate end of authority ('/', '?', '#', or urlEnd).
+    let authEnd = urlEnd;
+    for (let i = authStart; i < urlEnd; i++) {
+      const c = text[i];
+      if (c === '/' || c === '?' || c === '#') {
+        authEnd = i;
+        break;
+      }
+    }
+
+    // 1. Userinfo in authority.
+    const atIdx = text.indexOf('@', authStart);
+    if (atIdx !== -1 && atIdx < authEnd) {
+      const colonIdx = text.indexOf(':', authStart);
+      if (colonIdx !== -1 && colonIdx < atIdx) {
+        const pwStart = colonIdx + 1;
+        const pwEnd = atIdx;
+        if (pwEnd > pwStart) {
+          const pw = text.slice(pwStart, pwEnd);
+          if (!HANDLE_EXACT_RE.test(pw) && !PLACEHOLDER_RE.test(pw)) {
+            hits.push({
+              start: pwStart,
+              end: pwEnd,
+              value: pw,
+              layer: 'field',
+              ruleId: 'generic:url-userinfo-password',
+            });
+          }
+        }
+      } else {
+        const userOnly = text.slice(authStart, atIdx);
+        const evalRes = evaluateStatisticalCandidate(userOnly, {
+          isAssignmentRhs: false,
+          statsOpts,
+          notSecretFormats: compiledRules.notSecretFormats,
+        });
+        if (evalRes) {
+          hits.push({
+            start: authStart,
+            end: atIdx,
+            value: userOnly,
+            layer: 'statistical',
+            ruleId: evalRes.ruleId,
+          });
+        }
+      }
+    }
+
+    // Determine query and fragment bounds.
+    let qIdx = text.indexOf('?', authEnd);
+    if (qIdx >= urlEnd) qIdx = -1;
+    let fragIdx = text.indexOf('#', authEnd);
+    if (fragIdx >= urlEnd) fragIdx = -1;
+
+    const pathEnd =
+      qIdx !== -1 ? qIdx : fragIdx !== -1 ? fragIdx : urlEnd;
+
+    // 2. Path segments.
+    if (authEnd < pathEnd) {
+      let segStart = authEnd + 1;
+      while (segStart < pathEnd) {
+        let segEnd = text.indexOf('/', segStart);
+        if (segEnd === -1 || segEnd > pathEnd) segEnd = pathEnd;
+        if (segEnd > segStart) {
+          const seg = text.slice(segStart, segEnd);
+          if (!FILE_EXT_RE.test(seg)) {
+            const evalRes = evaluateStatisticalCandidate(seg, {
+              isAssignmentRhs: false,
+              statsOpts,
+              notSecretFormats: compiledRules.notSecretFormats,
+            });
+            if (evalRes) {
+              hits.push({
+                start: segStart,
+                end: segEnd,
+                value: seg,
+                layer: 'statistical',
+                ruleId: evalRes.ruleId,
+              });
+            }
+          }
+        }
+        segStart = segEnd + 1;
+      }
+    }
+
+    // 3. Query params.
+    if (qIdx !== -1) {
+      const qEnd = fragIdx !== -1 && fragIdx > qIdx ? fragIdx : urlEnd;
+      let pStart = qIdx + 1;
+      while (pStart < qEnd) {
+        let pEnd = text.indexOf('&', pStart);
+        if (pEnd === -1 || pEnd > qEnd) pEnd = qEnd;
+        const eqIdx = text.indexOf('=', pStart);
+        if (eqIdx !== -1 && eqIdx < pEnd) {
+          const rawParamKey = text.slice(pStart, eqIdx);
+          const normParamKey = normalizeKey(rawParamKey);
+          const vStart = eqIdx + 1;
+          const vEnd = pEnd;
+          if (vEnd > vStart) {
+            const val = text.slice(vStart, vEnd);
+            if (!HANDLE_EXACT_RE.test(val) && !PLACEHOLDER_RE.test(val)) {
+              if (
+                compiledRules.queryParams.has(normParamKey) &&
+                !compiledRules.notSecretKeys.has(normParamKey)
+              ) {
+                hits.push({
+                  start: vStart,
+                  end: vEnd,
+                  value: val,
+                  layer: 'field',
+                  ruleId: `generic:query-param:${normParamKey}`,
+                });
+              } else {
+                const evalRes = evaluateStatisticalCandidate(val, {
+                  isAssignmentRhs: true,
+                  statsOpts,
+                  notSecretFormats: compiledRules.notSecretFormats,
+                });
+                if (evalRes) {
+                  hits.push({
+                    start: vStart,
+                    end: vEnd,
+                    value: val,
+                    layer: 'statistical',
+                    ruleId: evalRes.ruleId,
+                  });
+                }
+              }
+            }
+          }
+        }
+        pStart = pEnd + 1;
+      }
+    }
+  }
+
+  return { hits, urlRanges };
+}
+
+function stripOuterWrapperDelimiters(
+  text: string,
+  start: number,
+  end: number,
+): { start: number; end: number; quoted: boolean } {
+  let s = start;
+  let e = end;
+  let quoted = false;
+
+  // Strip trailing sentence punctuation first (including trailing ':', avoiding '::').
+  while (e > s) {
+    const ch = text[e - 1];
+    if (ch === ',' || ch === ';' || ch === '.' || (ch === ':' && text[e - 2] !== ':')) {
+      e--;
+    } else {
+      break;
+    }
+  }
+
+  let changed = true;
+  while (changed && e > s) {
+    if (PLACEHOLDER_RE.test(text.slice(s, e))) break;
+    changed = false;
+    const first = text[s];
+    const last = text[e - 1];
+    if (
+      (first === '(' && last === ')') ||
+      (first === '[' && last === ']') ||
+      (first === '{' && last === '}') ||
+      (first === '<' && last === '>')
+    ) {
+      s++;
+      e--;
+      changed = true;
+      continue;
+    }
+    if (
+      e - s >= 2 &&
+      ((first === '"' && last === '"') ||
+        (first === "'" && last === "'") ||
+        (first === '`' && last === '`'))
+    ) {
+      s++;
+      e--;
+      quoted = true;
+      changed = true;
+      continue;
+    }
+    // Unpaired leading/trailing bracket or quote in broken JSON/YAML fragments.
+    // Do not strip a trailing closer if its matching opener appears inside the token (e.g. `sshd[123]`).
+    if (first === '(' || first === '[' || first === '{' || first === '<' || first === '"' || first === "'") {
+      s++;
+      changed = true;
+      continue;
+    }
+    const inner = text.slice(s, e - 1);
+    if (
+      (last === ')' && !inner.includes('(')) ||
+      (last === ']' && !inner.includes('[')) ||
+      (last === '}' && !inner.includes('{')) ||
+      (last === '>' && !inner.includes('<')) ||
+      last === '"' ||
+      last === "'"
+    ) {
+      e--;
+      changed = true;
+      continue;
+    }
+  }
+
+  return { start: s, end: e, quoted };
+}
+
+/**
+ * Extract candidates from unstructured text (logs, broken JSON/YAML fragments, CLI snippets).
+ * Handles quotes, first-`=` assignments, whitespace, and outer wrappers.
+ */
+export function scanUnstructuredCandidates(
+  text: string,
+  compiledRules: CompiledRules,
+  statsOpts: StatisticalOptions,
+  skipSpans: Span[],
+): StatHit[] {
+  const hits: StatHit[] = [];
+  const len = text.length;
+  let i = 0;
+
+  while (i < len) {
+    // Skip whitespace and non-ASCII characters outside quotes.
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code > 0x7e) {
+      i++;
+      continue;
+    }
+
+    // Quoted literal (single line, no spaces or inside assignment/JSON fragment).
+    if (text[i] === '"' || text[i] === "'" || text[i] === '`') {
+      const quote = text[i];
+      const qStart = i + 1;
+      let j = qStart;
+      let hasNewline = false;
+      while (j < len) {
+        if (quote !== "'" && text[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (text[j] === '\n' || text[j] === '\r') {
+          hasNewline = true;
+          break;
+        }
+        if (text[j] === quote) break;
+        j++;
+      }
+      if (!hasNewline && j < len && text[j] === quote) {
+        const qEnd = j;
+        i = j + 1;
+        if (qEnd > qStart && !overlapsAnySpan(qStart, qEnd, skipSpans)) {
+          const val = text.slice(qStart, qEnd);
+          if (!val.includes(' ') && !val.includes('\t')) {
+            const evalRes = evaluateStatisticalCandidate(val, {
+              isAssignmentRhs: false,
+              statsOpts,
+              notSecretFormats: compiledRules.notSecretFormats,
+            });
+            if (evalRes) {
+              hits.push({
+                start: qStart,
+                end: qEnd,
+                value: val,
+                layer: 'statistical',
+                ruleId: evalRes.ruleId,
+              });
+            }
+          }
+        }
+        continue;
+      }
+    }
+
+    // Compact whitespace-delimited ASCII token.
+    const tokStart = i;
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c <= 0x20 || c > 0x7e) break;
+      i++;
+    }
+    const tokEnd = i;
+    if (overlapsAnySpan(tokStart, tokEnd, skipSpans)) continue;
+
+    const stripped = stripOuterWrapperDelimiters(text, tokStart, tokEnd);
+    if (stripped.end <= stripped.start) continue;
+    if (overlapsAnySpan(stripped.start, stripped.end, skipSpans)) continue;
+
+    const rawTok = text.slice(tokStart, tokEnd);
+    const rawNoTrail = rawTok.replace(/[,;.)]+$/, '');
+    if (IPV6_RE.test(rawNoTrail)) continue;
+
+    const tok = text.slice(stripped.start, stripped.end);
+
+    // Check assignment `LHS=RHS` at first `=` only when LHS looks like key or flag.
+    const eqIdx = tok.indexOf('=');
+    if (eqIdx > 0 && eqIdx < tok.length - 1 && tok[eqIdx + 1] !== '=') {
+      const lhs = tok.slice(0, eqIdx);
+      if (/^(?:--?[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_.\-\[\]]*)$/.test(lhs)) {
+        const rhsRawStart = stripped.start + eqIdx + 1;
+        const rhsRawEnd = stripped.end;
+        const rhsStripped = stripOuterWrapperDelimiters(text, rhsRawStart, rhsRawEnd);
+        if (
+          rhsStripped.end > rhsStripped.start &&
+          !overlapsAnySpan(rhsStripped.start, rhsStripped.end, skipSpans)
+        ) {
+          const rhs = text.slice(rhsStripped.start, rhsStripped.end);
+          const evalRes = evaluateStatisticalCandidate(rhs, {
+            isAssignmentRhs: true,
+            statsOpts,
+            notSecretFormats: compiledRules.notSecretFormats,
+          });
+          if (evalRes) {
+            hits.push({
+              start: rhsStripped.start,
+              end: rhsStripped.end,
+              value: rhs,
+              layer: 'statistical',
+              ruleId: evalRes.ruleId,
+            });
+          }
+        }
+        continue;
+      }
+    }
+
+    // Handle broken JSON `"key":"value"` without space after colon.
+    const colonQuote = tok.indexOf(':"');
+    if (colonQuote > 0) {
+      const valPartStart = stripped.start + colonQuote + 2;
+      const valPartEnd = tok.endsWith('"') ? stripped.end - 1 : stripped.end;
+      if (valPartEnd > valPartStart) {
+        const val = text.slice(valPartStart, valPartEnd);
+        const evalRes = evaluateStatisticalCandidate(val, {
+          isAssignmentRhs: true,
+          statsOpts,
+          notSecretFormats: compiledRules.notSecretFormats,
+        });
+        if (evalRes) {
+          hits.push({
+            start: valPartStart,
+            end: valPartEnd,
+            value: val,
+            layer: 'statistical',
+            ruleId: evalRes.ruleId,
+          });
+        }
+      }
+      continue;
+    }
+
+    const evalRes = evaluateStatisticalCandidate(tok, {
+      isAssignmentRhs: false,
+      statsOpts,
+      notSecretFormats: compiledRules.notSecretFormats,
+    });
+    if (evalRes) {
+      hits.push({
+        start: stripped.start,
+        end: stripped.end,
+        value: tok,
+        layer: 'statistical',
+        ruleId: evalRes.ruleId,
+      });
+    }
+  }
+
+  return hits;
+}
