@@ -244,6 +244,36 @@ const KNOWN_DEV_CHUNKS = new Set([
   'i18n', 'l10n', 'ec2', 'rds', 'sqs', 'sns', 'iam', 'cdn', 'jvm', 'gpt',
 ]);
 
+// Segments of an identifier-shaped run: a lowercase word, a word with a short numeric
+// suffix, or a short number. Random values mix case or put digits in the middle of a
+// word, so they do not match.
+const IDENTIFIER_PART_RE = /^(?:|[a-z]{2,16}|[a-z]{1,6}\d{1,2}|\d{1,4})$/;
+
+/** Segments when the whole run is separated lowercase words and short numbers, else null. */
+function identifierParts(s: string): string[] | null {
+  const parts = s.split(/[-./:@_#]+/);
+  if (parts.length < 2) return null;
+  return parts.every((part) => IDENTIFIER_PART_RE.test(part)) ? parts : null;
+}
+
+// A chain of three or more ordinary words and short numbers (a dotted config key, a
+// metric name, a package path) is ordinary text: every segment costs about as many
+// tokens as it has characters, so the run carries no more randomness than the words.
+// A lowercase random tail still needs more tokens than its characters divided by 2.5.
+function isWordChainIdentifier(s: string): boolean {
+  const parts = identifierParts(s);
+  if (!parts) return false;
+  let words = 0;
+  for (const part of parts) {
+    if (!/^[a-z]{2,16}$/.test(part)) continue;
+    if (Math.min(getCl100kTokenCount(part), getCl100kTokenCount(' ' + part)) > part.length / 2.5) {
+      return false;
+    }
+    words++;
+  }
+  return words >= 3;
+}
+
 function isDecomposableIdentifier(s: string): boolean {
   if (!/^[A-Za-z0-9_.-]+$/.test(s)) return false;
 
@@ -293,6 +323,24 @@ function isDecomposableIdentifier(s: string): boolean {
   return goodParts === parts.length && wordParts >= 1 && coveredChars >= s.length * 0.65;
 }
 
+// Separators that mark a run as an identifier (npm name, provider name, model route,
+// dotted config key) rather than an opaque value, and the extra length such a run needs
+// before it can be treated as a secret.
+const SEPARATED_HINT_RE = /[-.:@_#]/;
+const SEPARATOR_EXTRA_MIN_LENGTH = 8;
+
+/** True when a rule file exempts this exact string as a known identifier shape. */
+export function matchesNotSecretShape(
+  value: string,
+  notSecretFormats: { id: string; regex: RegExp }[],
+): boolean {
+  for (const fmt of notSecretFormats) {
+    const re = new RegExp(`^(?:${fmt.regex.source})$`, fmt.regex.flags.replace(/g/g, ''));
+    if (re.test(value)) return true;
+  }
+  return false;
+}
+
 /**
  * Evaluate a single candidate string under statistical rules.
  * Returns null if skipped, or `{ ruleId }` if it should be masked.
@@ -303,6 +351,8 @@ export function evaluateStatisticalCandidate(
     isAssignmentRhs: boolean;
     statsOpts: StatisticalOptions;
     notSecretFormats: { id: string; regex: RegExp }[];
+    /** True when the candidate was cut out of a longer token by splitStructuralRuns. */
+    isFragment?: boolean;
   },
 ): { ruleId: string } | null {
   if (candidate.length === 0) return null;
@@ -312,7 +362,14 @@ export function evaluateStatisticalCandidate(
 
   if (UUID_RE.test(candidate)) return null;
 
+  // A statistical candidate is one compact value; whitespace means the span covers
+  // several words (a model name, a log phrase), not one opaque secret.
+  if (/\s/.test(candidate)) return null;
+
   if (candidate.length < options.statsOpts.minLength) return null;
+  if (SEPARATED_HINT_RE.test(candidate) && candidate.length < options.statsOpts.minLength + SEPARATOR_EXTRA_MIN_LENGTH) {
+    return null;
+  }
 
   if (
     GIT_SHA1_RE.test(candidate) ||
@@ -322,13 +379,14 @@ export function evaluateStatisticalCandidate(
     return null;
   }
 
-  for (const fmt of options.notSecretFormats) {
-    const re = new RegExp(`^(?:${fmt.regex.source})$`, fmt.regex.flags.replace(/g/g, ''));
-    if (re.test(candidate)) return null;
-  }
+  // Rule-file identifier exemptions describe complete tokens. A run cut out of a longer
+  // token must not inherit them: `call_<hex>:ptc:bad` is malformed as a whole, yet its
+  // first run alone looks like a well-formed tool-call id.
+  if (!options.isFragment && matchesNotSecretShape(candidate, options.notSecretFormats)) return null;
 
   if (!hasAtLeastNDistinctChars(candidate, 3)) return null;
   if (isVersionedIdentifier(candidate)) return null;
+  if (isWordChainIdentifier(candidate)) return null;
 
   if (
     SEMVER_RE.test(candidate) ||
@@ -671,6 +729,66 @@ function stripOuterWrapperDelimiters(
   return { start: s, end: e, quoted };
 }
 
+// Separators that mark a compact token as concatenated source text (broken JSON,
+// markdown links, code) instead of one credential value. Candidates are cut here rather
+// than scoring the concatenation of several short values.
+const FRAGMENT_DELIMITER_RE = /["'`,;()<>\[\]{}\\:#]/;
+
+/**
+ * Score the opaque runs of a value the same way for every caller: a value that spans
+ * several source tokens (quotes, brackets, separators) is cut before scoring, so one
+ * credential-looking run inside a fragment is judged on its own length.
+ */
+export function collectStatisticalRunHits(
+  text: string,
+  baseOffset: number,
+  value: string,
+  compiledRules: CompiledRules,
+  statsOpts: StatisticalOptions,
+  isAssignmentRhs: boolean,
+): StatHit[] {
+  const runs = splitStructuralRuns(value);
+  // A whole value that a rule file recognizes as an identifier shape keeps its exemption:
+  // cutting it up would let one run look like a well-formed id on its own.
+  if (matchesNotSecretShape(value, compiledRules.notSecretFormats)) return [];
+  const isFragment = runs.length > 1;
+  const hits: StatHit[] = [];
+  for (const run of runs) {
+    const start = baseOffset + run.start;
+    const end = baseOffset + run.end;
+    const piece = text.slice(start, end);
+    const evalRes = evaluateStatisticalCandidate(piece, {
+      isAssignmentRhs,
+      statsOpts,
+      notSecretFormats: compiledRules.notSecretFormats,
+      isFragment,
+    });
+    if (evalRes) {
+      hits.push({ start, end, value: piece, layer: 'statistical', ruleId: evalRes.ruleId });
+    }
+  }
+  return hits;
+}
+
+/** True when the text spans several source values instead of one compact value. */
+export function isStructuralFragment(value: string): boolean {
+  return FRAGMENT_DELIMITER_RE.test(value);
+}
+
+/** Split a compact token into the opaque runs between structural delimiters. */
+export function splitStructuralRuns(token: string): Span[] {
+  const runs: Span[] = [];
+  let start = 0;
+  for (let i = 0; i < token.length; i++) {
+    if (FRAGMENT_DELIMITER_RE.test(token[i])) {
+      if (i > start) runs.push({ start, end: i });
+      start = i + 1;
+    }
+  }
+  if (start < token.length) runs.push({ start, end: token.length });
+  return runs;
+}
+
 /**
  * Extract candidates from unstructured text (logs, broken JSON/YAML fragments, CLI snippets).
  * Handles quotes, first-`=` assignments, whitespace, and outer wrappers.
@@ -717,20 +835,9 @@ export function scanUnstructuredCandidates(
         if (qEnd > qStart && !overlapsAnySpan(qStart, qEnd, skipSpans)) {
           const val = text.slice(qStart, qEnd);
           if (!val.includes(' ') && !val.includes('\t')) {
-            const evalRes = evaluateStatisticalCandidate(val, {
-              isAssignmentRhs: false,
-              statsOpts,
-              notSecretFormats: compiledRules.notSecretFormats,
-            });
-            if (evalRes) {
-              hits.push({
-                start: qStart,
-                end: qEnd,
-                value: val,
-                layer: 'statistical',
-                ruleId: evalRes.ruleId,
-              });
-            }
+            hits.push(
+              ...collectStatisticalRunHits(text, qStart, val, compiledRules, statsOpts, false),
+            );
           }
         }
         continue;
@@ -789,13 +896,15 @@ export function scanUnstructuredCandidates(
       }
     }
 
-    // Handle broken JSON `"key":"value"` without space after colon.
+    // Handle broken JSON `"key":"value"` without space after colon, but only while the
+    // part after the colon is one value; otherwise the token concatenates several values
+    // and must be cut at the structural delimiters below.
     const colonQuote = tok.indexOf(':"');
     if (colonQuote > 0) {
       const valPartStart = stripped.start + colonQuote + 2;
       const valPartEnd = tok.endsWith('"') ? stripped.end - 1 : stripped.end;
-      if (valPartEnd > valPartStart) {
-        const val = text.slice(valPartStart, valPartEnd);
+      const val = valPartEnd > valPartStart ? text.slice(valPartStart, valPartEnd) : '';
+      if (val.length > 0 && !FRAGMENT_DELIMITER_RE.test(val)) {
         const evalRes = evaluateStatisticalCandidate(val, {
           isAssignmentRhs: true,
           statsOpts,
@@ -810,23 +919,47 @@ export function scanUnstructuredCandidates(
             ruleId: evalRes.ruleId,
           });
         }
+        continue;
       }
+    }
+
+    // Whole-token shapes that legitimately contain delimiters keep their existing exemption;
+    // splitting them would score a timestamp fragment as a random string.
+    if (
+      ISO_DATE_RE.test(tok) ||
+      TIME_RE.test(tok) ||
+      IPV4_RE.test(tok) ||
+      IPV6_RE.test(tok) ||
+      MAC_RE.test(tok)
+    ) {
       continue;
     }
 
-    const evalRes = evaluateStatisticalCandidate(tok, {
-      isAssignmentRhs: false,
-      statsOpts,
-      notSecretFormats: compiledRules.notSecretFormats,
-    });
-    if (evalRes) {
-      hits.push({
-        start: stripped.start,
-        end: stripped.end,
-        value: tok,
-        layer: 'statistical',
-        ruleId: evalRes.ruleId,
+    // A bare token that still holds quotes, brackets or value separators is a fragment
+    // of source text, not one opaque value: score the runs between those delimiters.
+    const runs = splitStructuralRuns(tok);
+    if (matchesNotSecretShape(tok, compiledRules.notSecretFormats)) continue;
+    const isFragment = runs.length > 1;
+    for (const run of runs) {
+      const start = stripped.start + run.start;
+      const end = stripped.start + run.end;
+      if (overlapsAnySpan(start, end, skipSpans)) continue;
+      const value = text.slice(start, end);
+      const evalRes = evaluateStatisticalCandidate(value, {
+        isAssignmentRhs: false,
+        statsOpts,
+        notSecretFormats: compiledRules.notSecretFormats,
+        isFragment,
       });
+      if (evalRes) {
+        hits.push({
+          start,
+          end,
+          value,
+          layer: 'statistical',
+          ruleId: evalRes.ruleId,
+        });
+      }
     }
   }
 
