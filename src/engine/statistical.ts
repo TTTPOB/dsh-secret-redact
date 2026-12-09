@@ -977,6 +977,8 @@ export function splitStructuralRuns(token: string): Span[] {
  * Extract candidates from unstructured text (logs, broken JSON/YAML fragments, CLI snippets).
  * Handles quotes, first-`=` assignments, whitespace, and outer wrappers.
  */
+const MAX_QUOTE_SCAN_DEPTH = 8;
+
 export function scanUnstructuredCandidates(
   text: string,
   compiledRules: CompiledRules,
@@ -984,8 +986,22 @@ export function scanUnstructuredCandidates(
   skipSpans: Span[],
 ): StatHit[] {
   const hits: StatHit[] = [];
-  const len = text.length;
-  let i = 0;
+  const mergedSkipSpans = mergeSortedSpans(skipSpans);
+  scanUnstructuredRange(text, 0, text.length, compiledRules, statsOpts, mergedSkipSpans, hits, 0);
+  return hits;
+}
+
+function scanUnstructuredRange(
+  text: string,
+  start: number,
+  len: number,
+  compiledRules: CompiledRules,
+  statsOpts: StatisticalOptions,
+  skipSpans: Span[],
+  hits: StatHit[],
+  depth: number,
+): void {
+  let i = start;
 
   while (i < len) {
     // Skip whitespace and non-ASCII characters outside quotes.
@@ -995,7 +1011,9 @@ export function scanUnstructuredCandidates(
       continue;
     }
 
-    // Quoted literal (single line, no spaces or inside assignment/JSON fragment).
+    // Quoted literal (single line): compact strings are scored as one value; strings with
+    // spaces or tabs are re-scanned recursively as unstructured text so inner tokens and
+    // nested assignments/quotes are still checked without scoring the whole phrase.
     if (text[i] === '"' || text[i] === "'" || text[i] === '`') {
       const quote = text[i];
       const qStart = i + 1;
@@ -1016,21 +1034,34 @@ export function scanUnstructuredCandidates(
       if (!hasNewline && j < len && text[j] === quote) {
         const qEnd = j;
         i = j + 1;
-        if (qEnd > qStart && !overlapsAnySpan(qStart, qEnd, skipSpans)) {
+        if (qEnd > qStart) {
           const val = text.slice(qStart, qEnd);
           if (!val.includes(' ') && !val.includes('\t')) {
-            const eqIdx = val.indexOf('=');
-            if (eqIdx > 0 && eqIdx < val.length - 1 && val[eqIdx + 1] !== '=' && ASSIGN_LHS_RE.test(val.slice(0, eqIdx))) {
-              const rhsStart = qStart + eqIdx + 1;
-              const rhs = val.slice(eqIdx + 1);
-              hits.push(
-                ...collectStatisticalRunHits(text, rhsStart, rhs, compiledRules, statsOpts, true, skipSpans),
-              );
-            } else {
-              hits.push(
-                ...collectStatisticalRunHits(text, qStart, val, compiledRules, statsOpts, false, skipSpans),
-              );
+            if (!overlapsMergedSpan(qStart, qEnd, skipSpans)) {
+              const eqIdx = val.indexOf('=');
+              if (eqIdx > 0 && eqIdx < val.length - 1 && val[eqIdx + 1] !== '=' && ASSIGN_LHS_RE.test(val.slice(0, eqIdx))) {
+                const rhsStart = qStart + eqIdx + 1;
+                const rhs = val.slice(eqIdx + 1);
+                hits.push(
+                  ...collectStatisticalRunHits(text, rhsStart, rhs, compiledRules, statsOpts, true, skipSpans),
+                );
+              } else {
+                hits.push(
+                  ...collectStatisticalRunHits(text, qStart, val, compiledRules, statsOpts, false, skipSpans),
+                );
+              }
             }
+          } else if (depth < MAX_QUOTE_SCAN_DEPTH && !isCoveredByAnySpan(qStart, qEnd, skipSpans)) {
+            scanUnstructuredRange(
+              text,
+              qStart,
+              qEnd,
+              compiledRules,
+              statsOpts,
+              skipSpans,
+              hits,
+              depth + 1,
+            );
           }
         }
         continue;
@@ -1123,6 +1154,4 @@ export function scanUnstructuredCandidates(
       ),
     );
   }
-
-  return hits;
 }

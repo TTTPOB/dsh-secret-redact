@@ -211,4 +211,66 @@ describe('Statistical false-positive controls', () => {
       [jsonLeafSecret],
     );
   });
+
+  it('scans inside whitespace-containing quoted strings without scoring the whole phrase', () => {
+    const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 69)) });
+    const v1 = opaque(18);
+    const v2 = opaque(18);
+    const v3 = opaque(18);
+    const v4 = opaque(18);
+
+    const positives: Array<[string, string[]]> = [
+      [`bash -c "export P=\\"${v1}\\"; run"`, [v1]],
+      [`ssh host "curl -H 'X-Key: ${v2}' https://example.com"`, [v2]],
+      [`sh -c "mytool --opt ${v3} --verbose"`, [v3]],
+      [`ssh host "curl -H 'X-Key: ${v2}' https://user:${v4}@example.com/${v3}"`, [v4, v3, v2]],
+    ];
+    for (const [input, expected] of positives) {
+      const res = redactor.redact(input);
+      for (const secret of expected) {
+        assert.ok(!res.text.includes(secret), `expected ${secret} to be masked`);
+      }
+      assert.deepEqual(
+        res.hits.map(({ start, end }) => input.slice(start, end)).sort(),
+        [...expected].sort(),
+        `exact value span mismatch for ${input}`,
+      );
+      assert.equal(redactor.restore(res.text).value, input);
+    }
+
+    const negatives = [
+      'git commit -m "fix the cache warmup for build-v2 runners"',
+      'bash -c "export P=\\"fix the cache warmup for build-v2 runners\\"; run"',
+      'ssh host "curl -H \'X-Key: connectionPoolTimeout\' https://example.com"',
+    ];
+    for (const safe of negatives) {
+      const res = redactor.redact(safe);
+      assert.equal(res.text, safe);
+      assert.equal(res.hits.length, 0);
+    }
+  });
+
+  it('keeps existing field and format hits intact without duplicating hits inside quoted strings', () => {
+    const redactor = createRedactor({
+      rules,
+      formats: [{ id: 'test-x-key-hdr', pattern: "X-Key:\\s*([A-Za-z0-9]{16,})", secretGroup: 1, source: 'test' }],
+      vault: createMemoryVault(Buffer.alloc(32, 70)),
+    });
+    const pwSecret = opaque(18);
+    const hdrSecret = opaque(18);
+
+    const fieldText = `bash -c "export password=\\"${pwSecret}\\"; run"`;
+    const fieldRes = redactor.redact(fieldText);
+    assert.equal(fieldRes.hits.length, 1);
+    assert.equal(fieldRes.hits[0]!.layer, 'field');
+    assert.ok(!fieldRes.text.includes(pwSecret));
+    assert.equal(redactor.restore(fieldRes.text).value, fieldText);
+
+    const fmtText = `ssh host "curl -H 'X-Key: ${hdrSecret}' https://example.com"`;
+    const fmtRes = redactor.redact(fmtText);
+    assert.equal(fmtRes.hits.length, 1);
+    assert.equal(fmtRes.hits[0]!.layer, 'format');
+    assert.ok(!fmtRes.text.includes(hdrSecret));
+    assert.equal(redactor.restore(fmtRes.text).value, fmtText);
+  });
 });
