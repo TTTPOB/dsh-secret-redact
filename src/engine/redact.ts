@@ -25,9 +25,7 @@ import {
   getCl100kTokenCount,
   isCoveredByAnySpan,
   isStructuralFragment,
-  matchesNotSecretShape,
   overlapsAnySpan,
-  splitStructuralRuns,
   scanParameterExpansions,
   scanUnstructuredCandidates,
   scanUrls,
@@ -825,50 +823,26 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           }
 
           if (canStat) {
-            // A leaf holding several source tokens (a regex literal, a code snippet) is scored
-            // per decoded run between structural delimiters, mapping half-open bounds back.
-            if (isStructuralFragment(leaf.value)) {
-              const runs = splitStructuralRuns(leaf.value);
-              const wholeExempt = matchesNotSecretShape(leaf.value, compiledRules.notSecretFormats);
-              for (const run of wholeExempt ? [] : runs) {
-                const start = mapSubOffset(leaf, run.start);
-                const end = mapSubOffset(leaf, run.end);
-                if (end <= start) continue;
-                const decodedRun = leaf.value.slice(run.start, run.end);
-                const res = evaluateStatisticalCandidate(decodedRun, {
-                  isAssignmentRhs: false,
-                  statsOpts,
-                  notSecretFormats: compiledRules.notSecretFormats,
-                  isFragment: runs.length > 1,
-                });
-                if (res) {
-                  const rawSlice = text.slice(start, end);
-                  addHit({
-                    start,
-                    end,
-                    value: rawSlice,
-                    propagateValues: rawSlice !== decodedRun ? [decodedRun] : undefined,
-                    layer: 'statistical',
-                    ruleId: res.ruleId,
-                  });
-                }
-              }
-            } else {
-              const statRes = evaluateStatisticalCandidate(leaf.value, {
-                isAssignmentRhs: false,
-                statsOpts,
-                notSecretFormats: compiledRules.notSecretFormats,
+            for (const sh of collectStatisticalRunHits(
+              leaf.value,
+              0,
+              leaf.value,
+              compiledRules,
+              statsOpts,
+              false,
+            )) {
+              const start = mapSubOffset(leaf, sh.start);
+              const end = mapSubOffset(leaf, sh.end);
+              if (end <= start) continue;
+              const rawSlice = text.slice(start, end);
+              addHit({
+                start,
+                end,
+                value: rawSlice,
+                propagateValues: rawSlice !== sh.value ? [sh.value] : undefined,
+                layer: 'statistical',
+                ruleId: sh.ruleId,
               });
-              if (statRes) {
-                addHit({
-                  start: leaf.start,
-                  end: leaf.end,
-                  value: rawLeafText,
-                  propagateValues: rawLeafText !== leaf.value ? [leaf.value] : undefined,
-                  layer: 'statistical',
-                  ruleId: statRes.ruleId,
-                });
-              }
             }
           }
         }

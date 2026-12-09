@@ -135,4 +135,33 @@ describe('Statistical false-positive controls', () => {
     assert.ok(!learnedRes.text.includes(learned));
     assert.equal(redactor.restore(learnedRes.text).value, learnedText);
   });
+
+  it('judges assignment RHS through the same run-splitting path as bare tokens and structured leaves while keeping isAssignmentRhs', () => {
+    const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 66)) });
+    const secret = opaque(20);
+
+    // Fragmented source snippet on an assignment RHS must split its runs instead of masking the whole RHS.
+    const rhsWithSecret = `payload="\\"prefix\\"${secret}"`;
+    const bareWithSecret = `"prefix"${secret}`;
+    const jsonWithSecret = `{"payload":"\\"prefix\\"${secret}"}`;
+
+    const rhsRes = redactor.redact(rhsWithSecret);
+    const bareRes = redactor.redact(bareWithSecret);
+    const jsonRes = redactor.redact(jsonWithSecret);
+    assert.ok(!rhsRes.text.includes(secret) && rhsRes.text.includes('prefix'));
+    assert.ok(!bareRes.text.includes(secret) && bareRes.text.includes('prefix'));
+    assert.ok(!jsonRes.text.includes(secret) && jsonRes.text.includes('prefix'));
+    assert.equal(rhsRes.hits.length, 1);
+    assert.equal(rhsRes.hits[0]!.end - rhsRes.hits[0]!.start, secret.length);
+    assert.equal(redactor.restore(rhsRes.text).value, rhsWithSecret);
+
+    // A harmless fragmented RHS must stay unmasked just like a bare token and JSON leaf.
+    const safeExpr = 'matcher="^(TODO|FIXME):[a-z]{3,8}$"';
+    assert.equal(redactor.redact(safeExpr).text, safeExpr);
+
+    // Assignment RHS still bypasses bare-token path exemptions.
+    const opaquePath = `/${opaque(14)}/${opaque(14)}`;
+    assert.equal(redactor.redact(`seen ${opaquePath}`).text, `seen ${opaquePath}`);
+    assert.ok(!redactor.redact(`cfg=${opaquePath}`).text.includes(opaquePath));
+  });
 });

@@ -810,17 +810,29 @@ export function collectStatisticalRunHits(
   compiledRules: CompiledRules,
   statsOpts: StatisticalOptions,
   isAssignmentRhs: boolean,
+  skipSpans: Span[] = [],
 ): StatHit[] {
+  // Whole-token shapes that legitimately contain delimiters keep their existing exemption:
+  // splitting them would score a timestamp or address fragment as a random string, and
+  // cutting a rule-file exempted identifier would let one run look like a valid id alone.
+  if (
+    ISO_DATE_RE.test(value) ||
+    TIME_RE.test(value) ||
+    IPV4_RE.test(value) ||
+    IPV6_RE.test(value) ||
+    MAC_RE.test(value) ||
+    matchesNotSecretShape(value, compiledRules.notSecretFormats)
+  ) {
+    return [];
+  }
   const runs = splitStructuralRuns(value);
-  // A whole value that a rule file recognizes as an identifier shape keeps its exemption:
-  // cutting it up would let one run look like a well-formed id on its own.
-  if (matchesNotSecretShape(value, compiledRules.notSecretFormats)) return [];
   const isFragment = runs.length > 1;
   const hits: StatHit[] = [];
   for (const run of runs) {
     const start = baseOffset + run.start;
     const end = baseOffset + run.end;
-    const piece = text.slice(start, end);
+    if (overlapsAnySpan(start, end, skipSpans)) continue;
+    const piece = value.slice(run.start, run.end);
     const evalRes = evaluateStatisticalCandidate(piece, {
       isAssignmentRhs,
       statsOpts,
@@ -941,20 +953,17 @@ export function scanUnstructuredCandidates(
           !overlapsAnySpan(rhsStripped.start, rhsStripped.end, skipSpans)
         ) {
           const rhs = text.slice(rhsStripped.start, rhsStripped.end);
-          const evalRes = evaluateStatisticalCandidate(rhs, {
-            isAssignmentRhs: true,
-            statsOpts,
-            notSecretFormats: compiledRules.notSecretFormats,
-          });
-          if (evalRes) {
-            hits.push({
-              start: rhsStripped.start,
-              end: rhsStripped.end,
-              value: rhs,
-              layer: 'statistical',
-              ruleId: evalRes.ruleId,
-            });
-          }
+          hits.push(
+            ...collectStatisticalRunHits(
+              text,
+              rhsStripped.start,
+              rhs,
+              compiledRules,
+              statsOpts,
+              true,
+              skipSpans,
+            ),
+          );
         }
         continue;
       }
@@ -969,62 +978,32 @@ export function scanUnstructuredCandidates(
       const valPartEnd = tok.endsWith('"') ? stripped.end - 1 : stripped.end;
       const val = valPartEnd > valPartStart ? text.slice(valPartStart, valPartEnd) : '';
       if (val.length > 0 && !FRAGMENT_DELIMITER_RE.test(val)) {
-        const evalRes = evaluateStatisticalCandidate(val, {
-          isAssignmentRhs: true,
-          statsOpts,
-          notSecretFormats: compiledRules.notSecretFormats,
-        });
-        if (evalRes) {
-          hits.push({
-            start: valPartStart,
-            end: valPartEnd,
-            value: val,
-            layer: 'statistical',
-            ruleId: evalRes.ruleId,
-          });
-        }
+        hits.push(
+          ...collectStatisticalRunHits(
+            text,
+            valPartStart,
+            val,
+            compiledRules,
+            statsOpts,
+            true,
+            skipSpans,
+          ),
+        );
         continue;
       }
     }
 
-    // Whole-token shapes that legitimately contain delimiters keep their existing exemption;
-    // splitting them would score a timestamp fragment as a random string.
-    if (
-      ISO_DATE_RE.test(tok) ||
-      TIME_RE.test(tok) ||
-      IPV4_RE.test(tok) ||
-      IPV6_RE.test(tok) ||
-      MAC_RE.test(tok)
-    ) {
-      continue;
-    }
-
-    // A bare token that still holds quotes, brackets or value separators is a fragment
-    // of source text, not one opaque value: score the runs between those delimiters.
-    const runs = splitStructuralRuns(tok);
-    if (matchesNotSecretShape(tok, compiledRules.notSecretFormats)) continue;
-    const isFragment = runs.length > 1;
-    for (const run of runs) {
-      const start = stripped.start + run.start;
-      const end = stripped.start + run.end;
-      if (overlapsAnySpan(start, end, skipSpans)) continue;
-      const value = text.slice(start, end);
-      const evalRes = evaluateStatisticalCandidate(value, {
-        isAssignmentRhs: false,
+    hits.push(
+      ...collectStatisticalRunHits(
+        text,
+        stripped.start,
+        tok,
+        compiledRules,
         statsOpts,
-        notSecretFormats: compiledRules.notSecretFormats,
-        isFragment,
-      });
-      if (evalRes) {
-        hits.push({
-          start,
-          end,
-          value,
-          layer: 'statistical',
-          ruleId: evalRes.ruleId,
-        });
-      }
-    }
+        false,
+        skipSpans,
+      ),
+    );
   }
 
   return hits;
