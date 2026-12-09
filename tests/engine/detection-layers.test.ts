@@ -640,3 +640,65 @@ it('treats a later numeric leaf equal to a known credential as sensitive', () =>
   assert.equal(later.changedScalarType, true);
   assert.notEqual((later.parts.values[0] as { label: unknown }).label, password);
 });
+
+it('keeps known-value propagation out of digest contexts and content-addressed object paths', () => {
+  const rules = baseRules();
+  rules.notSecret.formats.push({ id: 'test-sha256-digest', pattern: 'sha256:[0-9a-f]{16,}' });
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules, formats: [], vault });
+
+  // A hex digest an earlier session already stored: propagation must not split a digest.
+  const digest = randomBytes(32).toString('hex');
+  vault.put(digest);
+
+  const contexts = [
+    `/home/u/.dsh/attachments/v1/objects/${digest.slice(0, 2)}/${digest}`,
+    `image sha256:${digest} stored`,
+    `manifest @sha256:${digest} verified`,
+  ];
+  for (const [index, value] of contexts.entries()) {
+    const res = redactor.redact(value, { sessionId: `digest-${index}` });
+    assert.equal(res.text, value, `digest context ${index} must stay verbatim`);
+    assert.deepEqual(res.hits, [], `digest context ${index} must not be masked`);
+  }
+
+  // Only a digest-shaped leaf name is exempt; an ordinary path segment still propagates.
+  const inner = redactor.redact(`/var/cache/${digest}/output.log`, { sessionId: 'digest-inner' });
+  assert.equal(inner.hits.length, 1);
+  assert.ok(!inner.text.includes(digest));
+  assert.equal(redactor.restore(inner.text).value, `/var/cache/${digest}/output.log`);
+});
+
+it('never rewrites attachment references inside structured results', () => {
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
+  const digest = randomBytes(32).toString('hex');
+  vault.put(digest);
+  // Attachment ids are opaque handles the Host resolves; they may look random and be known already.
+  const opaque = `att_${randomBytes(12).toString('base64url')}`;
+  vault.put(opaque);
+
+  const payload = {
+    path: `/home/u/.dsh/attachments/v1/objects/${digest.slice(0, 2)}/${digest}`,
+    image: {
+      attachmentId: `sha256:${digest}`,
+      mediaType: 'image/png',
+      bytes: 8,
+      width: 2,
+      height: 2,
+    },
+    file: { attachmentId: opaque, name: 'notes.md', bytes: 8 },
+    content: [
+      { type: 'image', attachment: { attachmentId: `sha256:${digest}`, mediaType: 'image/png' } },
+      { type: 'file', attachment: { attachmentId: opaque, name: 'notes.md', bytes: 8 } },
+    ],
+  };
+
+  const res = redactor.redactResult({ texts: [], values: [payload] }, { sessionId: 'att-refs' });
+  assert.deepEqual(res.parts.values[0], payload);
+  assert.deepEqual(res.hits, []);
+
+  // The same value is still masked everywhere else.
+  const elsewhere = redactor.redact(`token=${opaque}`, { sessionId: 'att-elsewhere' });
+  assert.ok(!elsewhere.text.includes(opaque));
+});
