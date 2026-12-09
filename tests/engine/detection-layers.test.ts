@@ -825,7 +825,7 @@ it('projects decoded format hits and half-open escaped runs inside fragmented JS
 
 it('excludes an escape backslash before a closing quote from the trailing segment of a URL', () => {
   const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
-  const secret = randomBytes(12).toString('base64url');
+  const secret = randomUUID();
   const command = `bash -c "curl \\"https://example.com/${secret}\\""`;
   const res = redactor.redact(command, { sessionId: 'url-escaped-quote' });
 

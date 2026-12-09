@@ -213,7 +213,6 @@ describe('Statistical false-positive controls', () => {
   });
 
   it('scans inside whitespace-containing quoted strings without scoring the whole phrase', () => {
-    const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 69)) });
     const v1 = opaque(18);
     const v2 = opaque(18);
     const v3 = opaque(18);
@@ -226,6 +225,7 @@ describe('Statistical false-positive controls', () => {
       [`ssh host "curl -H 'X-Key: ${v2}' https://user:${v4}@example.com/${v3}"`, [v4, v3, v2]],
     ];
     for (const [input, expected] of positives) {
+      const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 69)) });
       const res = redactor.redact(input);
       for (const secret of expected) {
         assert.ok(!res.text.includes(secret), `expected ${secret} to be masked`);
@@ -244,6 +244,7 @@ describe('Statistical false-positive controls', () => {
       'ssh host "curl -H \'X-Key: connectionPoolTimeout\' https://example.com"',
     ];
     for (const safe of negatives) {
+      const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 69)) });
       const res = redactor.redact(safe);
       assert.equal(res.text, safe);
       assert.equal(res.hits.length, 0);
