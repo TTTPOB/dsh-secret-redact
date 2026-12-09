@@ -78,12 +78,39 @@ it('masks only field values in grep and rg output with location prefixes', () =>
   }
 });
 
+it('masks grep fields with only a line number or a line and column number', () => {
+  const value = 'hunter2';
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  for (const prefix of ['7:', '7:1:']) {
+    const text = `${prefix}password: ${value}`;
+    const result = redactor.redact(text);
+    const start = text.indexOf(value);
+    assert.deepEqual(result.hits.map(({ layer, start, end }) => ({ layer, start, end })), [
+      { layer: 'field', start, end: start + value.length },
+    ], prefix);
+    assert.equal(redactor.restore(result.text).value, text);
+  }
+});
+
+it('preserves CRLF after an unquoted grep field value', () => {
+  const value = 'hunter2';
+  const text = `app.yaml:7:password: ${value}\r\napp.yaml:8:user: app\r\n`;
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const result = redactor.redact(text);
+  const start = text.indexOf(value);
+  assert.deepEqual(result.hits.map(({ layer, start, end }) => ({ layer, start, end })), [
+    { layer: 'field', start, end: start + value.length },
+  ]);
+  assert.ok(result.text.endsWith('\r\napp.yaml:8:user: app\r\n'));
+  assert.equal(redactor.restore(result.text).value, text);
+});
+
 it('does not find fields in harmless grep matches or ordinary logs', () => {
   const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
   for (const text of [
     'app.yaml:7:user: app',
     '12:30:45 INFO started',
-    '12:30:45 password: hunter2',
+    '12:30:45 user: app',
   ]) {
     assert.deepEqual(redactor.redact(text).hits, []);
   }

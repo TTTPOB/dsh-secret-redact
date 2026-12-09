@@ -1017,8 +1017,7 @@ export function parseStructuredDocuments(text: string, singleAssignment = false)
   return yamlDoc ?? jsonDoc;
 }
 
-// A numeric path followed by a colon is indistinguishable from a log timestamp.
-const GREP_PREFIX_RE = /^(?:[A-Za-z]:)?(?!\d+:)(?:[^:\r\n]+:\d+:(?:\d+:)?|[^:\r\n]+?-\d+-)/;
+const GREP_PREFIX_RE = /^(?:\d+:(?:\d+:)?|(?:[A-Za-z]:)?(?:[^:\r\n]+:\d+:(?:\d+:)?|[^:\r\n]+?-\d+-))/;
 
 export function parseGrepLineLeaves(text: string): ParsedLeaf[] {
   const leaves: ParsedLeaf[] = [];
@@ -1028,7 +1027,8 @@ export function parseGrepLineLeaves(text: string): ParsedLeaf[] {
     if (prefix) {
       const bodyStart = prefix[0].length;
       const offset = lineStart + bodyStart;
-      for (const leaf of parseStructuredDocuments(line.slice(bodyStart), true)?.leaves ?? []) {
+      const bodyEnd = line.endsWith('\r') ? line.length - 1 : line.length;
+      for (const leaf of parseStructuredDocuments(line.slice(bodyStart, bodyEnd), true)?.leaves ?? []) {
         leaves.push({
           ...leaf,
           start: leaf.start + offset,
