@@ -467,7 +467,7 @@ export function parseJsonDocuments(text: string): ParsedDocument | null {
 // YAML Parser (using `yaml` AST with exact scalar ranges)
 // ============================================================================
 
-function looksLikeIniOrToml(text: string): boolean {
+function looksLikeIniOrToml(text: string, minAssignments = 2): boolean {
   const lines = text.split('\n', 40);
   let sectionHeaders = 0;
   let eqAssigns = 0;
@@ -491,7 +491,7 @@ function looksLikeIniOrToml(text: string): boolean {
   if (!hasMultilineString && otherLines > 0) return false;
   return (
     (sectionHeaders > 0 && eqAssigns > 0) ||
-    (eqAssigns >= 2 && yamlColons === 0 && otherLines === 0)
+    (eqAssigns >= minAssignments && yamlColons === 0 && otherLines === 0)
   );
 }
 
@@ -755,8 +755,8 @@ function stripIniUnquotedComment(text: string, start: number, end: number): numb
   return end;
 }
 
-export function parseIniTomlDocuments(text: string): ParsedDocument | null {
-  if (!looksLikeIniOrToml(text)) return null;
+export function parseIniTomlDocuments(text: string, singleAssignment = false): ParsedDocument | null {
+  if (!looksLikeIniOrToml(text, singleAssignment ? 1 : 2)) return null;
 
   interface RawEntry {
     sectionIdx: number;
@@ -995,11 +995,11 @@ function findFirstUnquotedEquals(text: string, start: number, end: number): numb
   return -1;
 }
 
-export function parseStructuredDocuments(text: string): ParsedDocument | null {
+export function parseStructuredDocuments(text: string, singleAssignment = false): ParsedDocument | null {
   const jsonDoc = parseJsonDocuments(text);
   if (jsonDoc && jsonDoc.complete) return jsonDoc;
 
-  const iniDoc = parseIniTomlDocuments(text);
+  const iniDoc = parseIniTomlDocuments(text, singleAssignment);
   if (iniDoc) return iniDoc;
 
   if (jsonDoc && isJsonStreamPrefix(text, jsonDoc)) return jsonDoc;
@@ -1015,4 +1015,29 @@ export function parseStructuredDocuments(text: string): ParsedDocument | null {
     };
   }
   return yamlDoc ?? jsonDoc;
+}
+
+// A numeric path followed by a colon is indistinguishable from a log timestamp.
+const GREP_PREFIX_RE = /^(?:[A-Za-z]:)?(?!\d+:)(?:[^:\r\n]+:\d+:(?:\d+:)?|[^:\r\n]+?-\d+-)/;
+
+export function parseGrepLineLeaves(text: string): ParsedLeaf[] {
+  const leaves: ParsedLeaf[] = [];
+  let lineStart = 0;
+  for (const line of text.split('\n')) {
+    const prefix = GREP_PREFIX_RE.exec(line);
+    if (prefix) {
+      const bodyStart = prefix[0].length;
+      const offset = lineStart + bodyStart;
+      for (const leaf of parseStructuredDocuments(line.slice(bodyStart), true)?.leaves ?? []) {
+        leaves.push({
+          ...leaf,
+          start: leaf.start + offset,
+          end: leaf.end + offset,
+          offsetMap: leaf.offsetMap?.map((pos) => pos + offset),
+        });
+      }
+    }
+    lineStart += line.length + 1;
+  }
+  return leaves;
 }

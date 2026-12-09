@@ -31,7 +31,7 @@ import {
   scanUrls,
 } from './statistical.ts';
 import type { Span } from './statistical.ts';
-import { parseStructuredDocuments } from './structured.ts';
+import { parseGrepLineLeaves, parseStructuredDocuments } from './structured.ts';
 import type { ParsedLeaf } from './structured.ts';
 import { restoreText } from './restore.ts';
 
@@ -561,9 +561,9 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
         : [];
     const leafSpans: Span[] = [];
 
-    if (doc) {
-      for (const leaf of doc.leaves) {
-        if (leaf.start < leaf.end) {
+    for (const [leaves, fieldOnly] of [[doc?.leaves ?? [], false], [parseGrepLineLeaves(text), true]] as const) {
+      for (const leaf of leaves) {
+        if (!fieldOnly && leaf.start < leaf.end) {
           leafSpans.push({ start: leaf.start, end: leaf.end });
         }
         if (leaf.valueKind === 'null' || leaf.valueKind === 'boolean') {
@@ -642,7 +642,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           continue;
         }
 
-        if (leaf.valueKind !== 'string' || leaf.value.length === 0) continue;
+        if (fieldOnly || leaf.valueKind !== 'string' || leaf.value.length === 0) continue;
 
         // Multi-word or embedded-structured string leaves (e.g. JSON inside JSON or stderr logs).
         const trimmedVal = leaf.value.trimStart();

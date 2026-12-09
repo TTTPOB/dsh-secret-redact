@@ -65,6 +65,8 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 - 反向名单：公钥、ID、`*_FILE`/`--token-file` 等文件路径引用、`key_sha256`/`token_hash` 等摘要、过期时间、scope、飞书资源 token。
 - `secret`、`key`、`token`、`auth`、`path`、`id`、`uuid` 不作为全局键名，只在父路径或协议上下文内生效。
 
+- 非结构化文本中，逐行识别 grep/rg 的路径和行号前缀（可含列号或使用上下文行的连字符分隔符），去掉前缀做字段检测，再把命中区间映射回原文，不推断跨行的字段路径。
+
 ### ③ 格式规则
 
 - 复用 gitleaks 默认规则集（固定 commit，由脚本转换为 JS 正则，见 `scripts/`），保留其 secretGroup、关键词和 allowlist 语义；`generic-api-key` 这类依赖熵的通用规则不导入（由①②覆盖）。

@@ -55,6 +55,40 @@ it('masks password fields in YAML and JSON fragments with line or host prefixes'
   }
 });
 
+it('masks only field values in grep and rg output with location prefixes', () => {
+  const value = 'hunter2';
+  const inputs = [
+    ['grep -n', `app.yaml:7:password: ${value}\napp.yaml:8:user: app\n`],
+    ['rg --column', `config/app.yaml:12:1:password: ${value}`],
+    ['grep context', `app.yaml-7-password: ${value}`],
+    ['JSON fragment', `config/应用.json:4:"password": "${value}",\r\n`],
+    ['TOML assignment', `config/app.toml:5:password = ${value}`],
+    ['env suffix', `.env:3:SERVICE_SECRET=${value}`],
+    ['mixed output', `rg: another file is missing\n--\n\napp.yaml-8-password: ${value}\nfinished\n`],
+  ] as const;
+  for (const [label, text] of inputs) {
+    const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+    const result = redactor.redact(text);
+    const start = text.indexOf(value);
+    assert.ok(!result.text.includes(value), label);
+    assert.deepEqual(result.hits.map(({ layer, start, end }) => ({ layer, start, end })), [
+      { layer: 'field', start, end: start + value.length },
+    ], label);
+    assert.equal(redactor.restore(result.text).value, text, label);
+  }
+});
+
+it('does not find fields in harmless grep matches or ordinary logs', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  for (const text of [
+    'app.yaml:7:user: app',
+    '12:30:45 INFO started',
+    '12:30:45 password: hunter2',
+  ]) {
+    assert.deepEqual(redactor.redact(text).hits, []);
+  }
+});
+
 describe('Candidate Splitting, Format Validation, Interval Merge & Propagation', () => {
   it('preserves trailing and middle = on assignments and Base64 while keeping field names intact', () => {
     const vault = createMemoryVault(Buffer.alloc(32, 8));
