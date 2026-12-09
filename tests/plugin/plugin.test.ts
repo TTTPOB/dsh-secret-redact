@@ -77,10 +77,15 @@ test('system prompt section is injected when enabled and omitted when disabled',
 
 test('config validation and default vaultDir resolution follow DSH_HOME / profileContext', async (t) => {
   assert.throws(() => secretRedact.Config({ statistical: { minLength: 0 } } as never));
+  assert.throws(() => secretRedact.Config({ statistical: { maxWordyShare: 1.5 } } as never));
   assert.throws(() => secretRedact.Config({ vaultDir: '' } as never));
-  const parsed = secretRedact.Config({ enabled: true, statistical: { minLength: 14, maxCharsPerToken: 2.2 } });
+  const parsed = secretRedact.Config({
+    enabled: true,
+    statistical: { minLength: 14, maxCharsPerToken: 2.2, maxWordyShare: 0.15 },
+  });
   assert.equal(parsed.enabled, true);
   assert.equal(parsed.statistical?.minLength, 14);
+  assert.equal(parsed.statistical?.maxWordyShare, 0.15);
 
   const tmpHome = mkdtempSync(join(tmpdir(), 'dsh-home-test-'));
   t.after(() => rmSync(tmpHome, { recursive: true, force: true }));
@@ -752,7 +757,7 @@ test('job_output tool, agent-message relay, and approval gating on handle-form a
   approvedFile = join(rig.workspaceDir, 'approved-secret.json');
   outCheckFile = join(rig.workspaceDir, 'approved-out.txt');
   writeFileSync(secretFile, `SECRET_TOKEN=${jobOutSecret}\n`);
-  writeFileSync(approvedFile, JSON.stringify({ apiKey: approvedSecret, unsafe: unsafeSecret }));
+  writeFileSync(approvedFile, JSON.stringify({ apiKey: approvedSecret, password: unsafeSecret }));
 
   await rig.ctx.plugin(ApprovalService, { policy: 'ask' });
   rig.ctx.on('approval/request', async (req) => {

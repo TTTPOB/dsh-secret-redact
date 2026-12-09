@@ -42,6 +42,7 @@ export const Config: Schema<PluginConfig> = Schema.object({
   statistical: Schema.object({
     minLength: Schema.number().min(1),
     maxCharsPerToken: Schema.number().min(0.1),
+    maxWordyShare: Schema.number().min(0).max(1),
   }),
 });
 

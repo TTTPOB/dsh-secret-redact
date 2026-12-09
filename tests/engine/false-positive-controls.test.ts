@@ -38,7 +38,7 @@ function separated(value: string): string {
 describe('Statistical false-positive controls', () => {
   const rules = baseRules();
 
-  it('needs a longer run before a separated identifier counts as a secret', () => {
+  it('masks separated random tokens and merges single -/_ runs without flagging gpt-6-luna or wordy identifiers', () => {
     const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 61)) });
     const plain = opaque(15);
     const withSeparators = separated(plain);
@@ -48,23 +48,51 @@ describe('Statistical false-positive controls', () => {
     assert.equal(redactor.restore(plainRes.text).value, `key = ${plain}`);
 
     const sepRes = redactor.redact(`key = ${withSeparators}`);
-    assert.ok(
-      withSeparators.length > plain.length && withSeparators.length < 20,
-      'the separated form must stay a short identifier',
-    );
-    assert.equal(sepRes.text, `key = ${withSeparators}`);
+    assert.ok(!sepRes.text.includes(withSeparators), 'separated random token must be masked');
+    assert.equal(redactor.restore(sepRes.text).value, `key = ${withSeparators}`);
+
+    // Deterministic -/_ merge check: `syn` is wordy (wordyShare = 3/15 = 0.20 > 0.1) and each
+    // non-wordy segment is 4 chars (< 12), so only merging across single `-` / `_` reaches >= 12.
+    const merged = 'syn_k9Pm-qR7v_z2Lx';
+    const mergedRes = redactor.redact(`token = ${merged}`);
+    assert.ok(!mergedRes.text.includes(merged), 'adjacent non-wordy segments across -/_ must merge');
+    assert.equal(redactor.restore(mergedRes.text).value, `token = ${merged}`);
+
+    // Non-dash/underscore separators (`.`, `:`) must NOT merge non-wordy segments.
+    for (const unmerged of ['syn_k9Pm.qR7v.z2Lx', 'syn_k9Pm:qR7v:z2Lx']) {
+      assert.equal(redactor.redact(`token = ${unmerged}`).text, `token = ${unmerged}`);
+    }
+
+    // Pin boundary identifier gpt-6-luna (wordyShare = 1/8 = 0.125 > 0.1) and other identifiers.
+    for (const ident of [
+      'gpt-6-luna',
+      'llab3-strata',
+      'known:known:vault@0-12',
+      'r7525-node3',
+      'gemini-4-hydrogen',
+    ]) {
+      for (const text of [`model = ${ident}`, `Selected ${ident} for check`]) {
+        assert.equal(redactor.redact(text).text, text, `${ident} must stay intact`);
+      }
+    }
+    // Lower minLength below 10 so gpt-6-luna reaches wordyShare scoring (0.125 > 0.1).
+    const shortFloorRedactor = createRedactor({
+      rules,
+      formats: [],
+      vault: createMemoryVault(Buffer.alloc(32, 67)),
+      statistical: { minLength: 8 },
+    });
+    assert.equal(shortFloorRedactor.redact('model = gpt-6-luna').text, 'model = gpt-6-luna');
   });
 
   it('leaves a chain of ordinary words alone in every context', () => {
     const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 62)) });
-    // The long chains are dense enough that the statistical layer scores them, so only the
-    // word-chain exemption keeps them intact.
     for (const chain of [
-      'hrim.thil.dalk.lorn',
-      'bren.lorn.nu.quor',
-      'quor.to.neth.7',
-      'granethquen.kelmir.danlo',
-      'durdurthil.torthilrow.gramirthil',
+      'config.server.timeout.retry',
+      'build-cache-warmup-v2',
+      'service.router.health.check',
+      'request.handler.stream.codec',
+      'storage.bucket.policy.version',
     ]) {
       for (const text of [
         `filter = ${chain} enabled`,
@@ -102,7 +130,7 @@ describe('Statistical false-positive controls', () => {
 
     // Values an older build learned for ordinary text must not spread forever, both for a
     // short identifier and for a long chain that the statistical layer still scores.
-    for (const chain of ['hrim.thil.dalk.lorn', 'granethquen.kelmir.danlo']) {
+    for (const chain of ['config.server.timeout.retry', 'build-cache-warmup-v2']) {
       vault.put(chain);
       const chainText = `the loader used ${chain} for the shard`;
       assert.equal(redactor.redact(chainText).text, chainText);
@@ -119,11 +147,11 @@ describe('Statistical false-positive controls', () => {
     const fragmentText = `dump {"a":"${fragment}"} end`;
     assert.ok(redactor.redact(fragmentText).text.includes('thilvaybrenloren'));
 
-    const phrase = `${opaque(20)} hrim-thil-dalk`;
+    const phrase = `${opaque(20)} server-timeout-retry`;
     vault.put(phrase);
     const phraseRes = redactor.redact(`note: ${phrase} done`);
     assert.ok(
-      phraseRes.text.includes('hrim-thil-dalk'),
+      phraseRes.text.includes('server-timeout-retry'),
       'a two-word vault value must not be propagated as one credential',
     );
 
@@ -163,5 +191,24 @@ describe('Statistical false-positive controls', () => {
     const opaquePath = `/${opaque(14)}/${opaque(14)}`;
     assert.equal(redactor.redact(`seen ${opaquePath}`).text, `seen ${opaquePath}`);
     assert.ok(!redactor.redact(`cfg=${opaquePath}`).text.includes(opaquePath));
+  });
+
+  it('keeps lone punctuation intact unless paired quotes, key-value syntax, or unparsed code structure appears', () => {
+    const redactor = createRedactor({ rules, formats: [], vault: createMemoryVault(Buffer.alloc(32, 68)) });
+    const rhsPassword = `N=${opaque(10)}:${opaque(10)}#${opaque(8)}`;
+    const rhsText = `item=${rhsPassword}`;
+    const rhsRes = redactor.redact(rhsText);
+    assert.deepEqual(
+      rhsRes.hits.map(({ start, end }) => rhsText.slice(start, end)),
+      [rhsPassword],
+    );
+
+    const jsonLeafSecret = `${opaque(12)}:${opaque(8)}#${opaque(6)}[0]`;
+    const jsonText = JSON.stringify({ payload: jsonLeafSecret });
+    const jsonRes = redactor.redact(jsonText);
+    assert.deepEqual(
+      jsonRes.hits.map(({ start, end }) => jsonText.slice(start, end)),
+      [jsonLeafSecret],
+    );
   });
 });

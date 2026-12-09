@@ -166,8 +166,10 @@ export interface Redactor {
 /** Statistical detector parameters; defaults are starting points to be tuned by the eval. */
 export interface StatisticalOptions {
   minLength: number
-  /** Candidates with characters-per-token at or below this value are treated as random. */
+  /** Per-run characters-per-token threshold below which an alphanumeric segment is non-wordy. */
   maxCharsPerToken: number
+  /** Candidates whose share of wordy alphanumeric characters is at or below this value are treated as random. */
+  maxWordyShare: number
 }
 
 /**

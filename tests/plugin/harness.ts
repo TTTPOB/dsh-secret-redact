@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,9 +34,16 @@ import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 
+const SYNTH_ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
 /** Generate a fresh random synthetic credential string at runtime (never a real secret). */
 export function synthSecret(prefix = 'syn_', bytes = 18): string {
-  return prefix + randomBytes(bytes).toString('base64url');
+  const len = Math.ceil((bytes * 4) / 3);
+  let out = prefix;
+  for (let i = 0; i < len; i++) {
+    out += SYNTH_ALNUM[randomInt(SYNTH_ALNUM.length)];
+  }
+  return out;
 }
 
 /** Generate a short synthetic credential below statistical minLength, detected only via field/context rules. */

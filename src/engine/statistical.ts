@@ -279,35 +279,7 @@ const KNOWN_DEV_CHUNKS = new Set([
   'i18n', 'l10n', 'ec2', 'rds', 'sqs', 'sns', 'iam', 'cdn', 'jvm', 'gpt',
 ]);
 
-// Segments of an identifier-shaped run: a lowercase word, a word with a short numeric
-// suffix, or a short number. Random values mix case or put digits in the middle of a
-// word, so they do not match.
-const IDENTIFIER_PART_RE = /^(?:|[a-z]{2,16}|[a-z]{1,6}\d{1,2}|\d{1,4})$/;
 
-/** Segments when the whole run is separated lowercase words and short numbers, else null. */
-function identifierParts(s: string): string[] | null {
-  const parts = s.split(/[-./:@_#]+/);
-  if (parts.length < 2) return null;
-  return parts.every((part) => IDENTIFIER_PART_RE.test(part)) ? parts : null;
-}
-
-// A chain of three or more ordinary words and short numbers (a dotted config key, a
-// metric name, a package path) is ordinary text: every segment costs about as many
-// tokens as it has characters, so the run carries no more randomness than the words.
-// A lowercase random tail still needs more tokens than its characters divided by 2.5.
-function isWordChainIdentifier(s: string): boolean {
-  const parts = identifierParts(s);
-  if (!parts) return false;
-  let words = 0;
-  for (const part of parts) {
-    if (!/^[a-z]{2,16}$/.test(part)) continue;
-    if (Math.min(getCl100kTokenCount(part), getCl100kTokenCount(' ' + part)) > part.length / 2.5) {
-      return false;
-    }
-    words++;
-  }
-  return words >= 3;
-}
 
 function isDecomposableIdentifier(s: string): boolean {
   if (!/^[A-Za-z0-9_.-]+$/.test(s)) return false;
@@ -358,11 +330,87 @@ function isDecomposableIdentifier(s: string): boolean {
   return goodParts === parts.length && wordParts >= 1 && coveredChars >= s.length * 0.65;
 }
 
-// Separators that mark a run as an identifier (npm name, provider name, model route,
-// dotted config key) rather than an opaque value, and the extra length such a run needs
-// before it can be treated as a secret.
-const SEPARATED_HINT_RE = /[-.:@_#]/;
-const SEPARATOR_EXTRA_MIN_LENGTH = 8;
+const SHORT_DIGITS_RE = /^\d{1,4}$/;
+
+/**
+ * Compute the fraction of alphanumeric characters belonging to word-like segments
+ * (short <=4-digit numbers or segments whose cl100k token efficiency reaches maxCharsPerToken).
+ * Punctuation is excluded so a single unfamiliar abbreviation or separator does not pull down
+ * the whole identifier. Returns null when the candidate contains no alphanumeric characters.
+ */
+export interface WordyRunStats {
+  wordyShare: number;
+  maxNonWordyRunLength: number;
+}
+
+/**
+ * Summarize alphanumeric segment wordiness across a candidate, ignoring punctuation.
+ * A segment is wordy if it is a <=4-digit number or its cl100k token efficiency reaches
+ * maxCharsPerToken. Returns null when the candidate contains no alphanumeric characters.
+ */
+const ALNUM_RUN_RE = /[A-Za-z0-9]+/g;
+
+/**
+ * Summarize alphanumeric segment wordiness across a candidate, ignoring punctuation.
+ * A segment is wordy if it is a <=4-digit number or its cl100k token efficiency reaches
+ * maxCharsPerToken. Adjacent non-wordy segments separated only by a single `-` or `_` are
+ * merged (including the separator) when computing maxNonWordyRunLength so base64url tokens
+ * are not fragmented, while `.`, `:`, `/`, `@`, `#` stay split.
+ * Returns null when the candidate contains no alphanumeric characters.
+ */
+export function analyzeWordyRuns(candidate: string, maxCharsPerToken: number): WordyRunStats | null {
+  let totalAlnumChars = 0;
+  let wordyAlnumChars = 0;
+  let maxNonWordyRunLength = 0;
+  let mergedStart = -1;
+  let mergedEnd = -1;
+
+  ALNUM_RUN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ALNUM_RUN_RE.exec(candidate)) !== null) {
+    const run = match[0];
+    const start = match.index;
+    const end = start + run.length;
+    totalAlnumChars += run.length;
+
+    const isWordy =
+      SHORT_DIGITS_RE.test(run) ||
+      run.length / Math.min(getCl100kTokenCount(run), getCl100kTokenCount(' ' + run)) >=
+        maxCharsPerToken;
+
+    if (isWordy) {
+      wordyAlnumChars += run.length;
+      mergedStart = -1;
+      mergedEnd = -1;
+      continue;
+    }
+
+    const canMerge =
+      mergedEnd !== -1 &&
+      start - mergedEnd === 1 &&
+      (candidate[mergedEnd] === '-' || candidate[mergedEnd] === '_');
+    if (canMerge) {
+      mergedEnd = end;
+    } else {
+      mergedStart = start;
+      mergedEnd = end;
+    }
+    const mergedLen = mergedEnd - mergedStart;
+    if (mergedLen > maxNonWordyRunLength) {
+      maxNonWordyRunLength = mergedLen;
+    }
+  }
+
+  if (totalAlnumChars === 0) return null;
+  return {
+    wordyShare: wordyAlnumChars / totalAlnumChars,
+    maxNonWordyRunLength,
+  };
+}
+
+export function computeWordyShare(candidate: string, maxCharsPerToken: number): number | null {
+  return analyzeWordyRuns(candidate, maxCharsPerToken)?.wordyShare ?? null;
+}
 
 /** True when a rule file exempts this exact string as a known identifier shape. */
 export function matchesNotSecretShape(
@@ -402,10 +450,6 @@ export function evaluateStatisticalCandidate(
   if (/\s/.test(candidate)) return null;
 
   if (candidate.length < options.statsOpts.minLength) return null;
-  if (SEPARATED_HINT_RE.test(candidate) && candidate.length < options.statsOpts.minLength + SEPARATOR_EXTRA_MIN_LENGTH) {
-    return null;
-  }
-
   if (
     GIT_SHA1_RE.test(candidate) ||
     SHA256_DIGEST_RE.test(candidate) ||
@@ -421,7 +465,6 @@ export function evaluateStatisticalCandidate(
 
   if (!hasAtLeastNDistinctChars(candidate, 3)) return null;
   if (isVersionedIdentifier(candidate)) return null;
-  if (isWordChainIdentifier(candidate)) return null;
 
   if (
     SEMVER_RE.test(candidate) ||
@@ -451,9 +494,12 @@ export function evaluateStatisticalCandidate(
     if (isDecomposableIdentifier(candidate)) return null;
   }
 
-  const tokens = getCl100kTokenCount(candidate);
-  const charsPerToken = candidate.length / tokens;
-  if (charsPerToken <= options.statsOpts.maxCharsPerToken) {
+  const runStats = analyzeWordyRuns(candidate, options.statsOpts.maxCharsPerToken);
+  if (
+    runStats !== null &&
+    (runStats.wordyShare <= options.statsOpts.maxWordyShare ||
+      runStats.maxNonWordyRunLength >= options.statsOpts.minLength)
+  ) {
     return { ruleId: 'statistical:bpe-te' };
   }
 
@@ -461,7 +507,7 @@ export function evaluateStatisticalCandidate(
 }
 
 const URL_RE =
-  /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^\s"'<>`)\]]*\[[0-9a-fA-F:.%]+\][^\s"'<>`)\]]*|[^\s"'<>`)\]]+)/g;
+  /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^\s"'<>`|)\]]*\[[0-9a-fA-F:.%]+\][^\s"'<>`|)\]]*|[^\s"'<>`|)\]]+)/g;
 
 function trimUrlTrailingPunct(text: string, start: number, end: number): number {
   let e = end;
@@ -758,16 +804,27 @@ function stripOuterWrapperDelimiters(
       changed = true;
       continue;
     }
-    // Unpaired escaped quote opener in a broken fragment (`\"secret").
-    if (first === '\\' && isQuote(text[s + 1])) {
+    // Unpaired escaped quote opener in a broken fragment (`\"secret`), only when no inner closing quote exists.
+    if (
+      e - s >= 3 &&
+      first === '\\' &&
+      isQuote(text[s + 1]) &&
+      !text.slice(s + 2, e - 1).includes(text[s + 1]!)
+    ) {
       s += 2;
       quoted = true;
       changed = true;
       continue;
     }
     // Unpaired leading/trailing bracket or quote in broken JSON/YAML fragments.
-    // Do not strip a trailing closer if its matching opener appears inside the token (e.g. `sshd[123]`).
-    if (first === '(' || first === '[' || first === '{' || first === '<' || first === '"' || first === "'") {
+    // Do not strip an opener/closer if its mate appears inside the token (e.g. `sshd[123]` or `"prefix"secret`).
+    if (
+      first === '(' ||
+      first === '[' ||
+      first === '{' ||
+      first === '<' ||
+      ((first === '"' || first === "'") && !text.slice(s + 1, e - 1).includes(first))
+    ) {
       s++;
       changed = true;
       continue;
@@ -793,15 +850,19 @@ function stripOuterWrapperDelimiters(
   return { start: s, end: e, quoted };
 }
 
-// Separators that mark a compact token as concatenated source text (broken JSON,
-// markdown links, code) instead of one credential value. Candidates are cut here rather
-// than scoring the concatenation of several short values.
-const FRAGMENT_DELIMITER_RE = /["'`,;()<>\[\]{}\\:#]/;
+// Separators used to split a confirmed structural fragment into opaque runs.
+const ASSIGN_LHS_RE = /^(?:--?[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_.\-\[\]]*)$/;
+const FRAGMENT_DELIMITER_RE = /["'`,;()<>[\]{}\\:#|]/;
+const PAIRED_QUOTES_RE = /"[^"]*"|'[^']*'|`[^`]*`/;
+const KEY_VALUE_SYNTAX_RE =
+  /(?:["']\s*[:,]|[:,]\s*["'{\[]|[,;|{\[(]\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=|\{[^}]*:[^}]*\})/;
+const CODE_STRUCTURE_RE =
+  /(?:[)\]]\??\.[A-Za-z_]|[A-Za-z_]\.[A-Za-z0-9_]+(?:<[^>]+>|\[[^\]]+\])|\]\(|[({\[<][^)}\]>]*[)}\]>].*[({\[<][^)}\]>]*[)}\]>])/;
 
 /**
- * Score the opaque runs of a value the same way for every caller: a value that spans
- * several source tokens (quotes, brackets, separators) is cut before scoring, so one
- * credential-looking run inside a fragment is judged on its own length.
+ * Score the opaque runs of a value the same way for every caller: only values with
+ * paired quotes, key-value syntax, or (outside parsed JSON strings) code/bracket structure
+ * are cut before scoring. A lone `#`, `:`, `,`, bracket, or backslash stays intact.
  */
 export function collectStatisticalRunHits(
   text: string,
@@ -811,6 +872,7 @@ export function collectStatisticalRunHits(
   statsOpts: StatisticalOptions,
   isAssignmentRhs: boolean,
   skipSpans: Span[] = [],
+  parsedJsonLeaf = false,
 ): StatHit[] {
   // Whole-token shapes that legitimately contain delimiters keep their existing exemption:
   // splitting them would score a timestamp or address fragment as a random string, and
@@ -825,16 +887,32 @@ export function collectStatisticalRunHits(
   ) {
     return [];
   }
-  const runs = splitStructuralRuns(value);
+  const shouldSplit = parsedJsonLeaf
+    ? PAIRED_QUOTES_RE.test(value) || KEY_VALUE_SYNTAX_RE.test(value)
+    : isStructuralFragment(value);
+  const runs = shouldSplit ? splitStructuralRuns(value) : [{ start: 0, end: value.length }];
   const isFragment = runs.length > 1;
   const hits: StatHit[] = [];
   for (const run of runs) {
-    const start = baseOffset + run.start;
-    const end = baseOffset + run.end;
+    let runStart = run.start;
+    let runEnd = run.end;
+    let runIsAssignmentRhs = isAssignmentRhs;
+    if (shouldSplit) {
+      const rawRun = value.slice(runStart, runEnd);
+      const eqIdx = rawRun.indexOf('=');
+      if (eqIdx > 0 && eqIdx < rawRun.length - 1 && rawRun[eqIdx + 1] !== '=') {
+        if (ASSIGN_LHS_RE.test(rawRun.slice(0, eqIdx))) {
+          runStart += eqIdx + 1;
+          runIsAssignmentRhs = true;
+        }
+      }
+    }
+    const start = baseOffset + runStart;
+    const end = baseOffset + runEnd;
     if (overlapsAnySpan(start, end, skipSpans)) continue;
-    const piece = value.slice(run.start, run.end);
+    const piece = value.slice(runStart, runEnd);
     const evalRes = evaluateStatisticalCandidate(piece, {
-      isAssignmentRhs,
+      isAssignmentRhs: runIsAssignmentRhs,
       statsOpts,
       notSecretFormats: compiledRules.notSecretFormats,
       isFragment,
@@ -846,9 +924,13 @@ export function collectStatisticalRunHits(
   return hits;
 }
 
-/** True when the text spans several source values instead of one compact value. */
+/** True when the text shows paired quotes, key-value syntax, or structured code delimiters. */
 export function isStructuralFragment(value: string): boolean {
-  return FRAGMENT_DELIMITER_RE.test(value);
+  return (
+    PAIRED_QUOTES_RE.test(value) ||
+    KEY_VALUE_SYNTAX_RE.test(value) ||
+    CODE_STRUCTURE_RE.test(value)
+  );
 }
 
 /** Split a compact token into the opaque runs between structural delimiters. */
@@ -911,20 +993,30 @@ export function scanUnstructuredCandidates(
         if (qEnd > qStart && !overlapsAnySpan(qStart, qEnd, skipSpans)) {
           const val = text.slice(qStart, qEnd);
           if (!val.includes(' ') && !val.includes('\t')) {
-            hits.push(
-              ...collectStatisticalRunHits(text, qStart, val, compiledRules, statsOpts, false),
-            );
+            const eqIdx = val.indexOf('=');
+            if (eqIdx > 0 && eqIdx < val.length - 1 && val[eqIdx + 1] !== '=' && ASSIGN_LHS_RE.test(val.slice(0, eqIdx))) {
+              const rhsStart = qStart + eqIdx + 1;
+              const rhs = val.slice(eqIdx + 1);
+              hits.push(
+                ...collectStatisticalRunHits(text, rhsStart, rhs, compiledRules, statsOpts, true, skipSpans),
+              );
+            } else {
+              hits.push(
+                ...collectStatisticalRunHits(text, qStart, val, compiledRules, statsOpts, false, skipSpans),
+              );
+            }
           }
         }
         continue;
       }
     }
 
-    // Compact whitespace-delimited ASCII token.
+    // Compact whitespace-delimited ASCII token (stop a leading URL before a shell pipe `|`).
     const tokStart = i;
     while (i < len) {
       const c = text.charCodeAt(i);
       if (c <= 0x20 || c > 0x7e) break;
+      if (c === 0x7c && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text.slice(tokStart, i))) break;
       i++;
     }
     const tokEnd = i;
@@ -944,7 +1036,7 @@ export function scanUnstructuredCandidates(
     const eqIdx = tok.indexOf('=');
     if (eqIdx > 0 && eqIdx < tok.length - 1 && tok[eqIdx + 1] !== '=') {
       const lhs = tok.slice(0, eqIdx);
-      if (/^(?:--?[A-Za-z0-9_-]+|[A-Za-z_][A-Za-z0-9_.\-\[\]]*)$/.test(lhs)) {
+      if (ASSIGN_LHS_RE.test(lhs)) {
         const rhsRawStart = stripped.start + eqIdx + 1;
         const rhsRawEnd = stripped.end;
         const rhsStripped = stripOuterWrapperDelimiters(text, rhsRawStart, rhsRawEnd);

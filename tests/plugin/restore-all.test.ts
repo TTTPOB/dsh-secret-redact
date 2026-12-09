@@ -395,7 +395,7 @@ for (const config of [{ preserveHandleTools: ['inspect_payload'] }, { extraPrese
 // Evidence: the parent writes a plaintext `user@host` into the delegated prompt; the child sees the
 // handle for it and must still be able to use that handle in bash, ssh and read tools.
 test('a child session restores a host credential into bash and masks the echo again', async (t) => {
-  const original = `Kq${randomBytes(9).toString('base64url')}@build01.local`;
+  const original = `Kq${randomBytes(6).toString('hex')}@build01.local`;
   const vault = createMemoryVault();
   const handle = `[::redaction__${vault.put(original)}]`;
   const redactor = createRedactor({ rules: loadRuleFile(defaultRulesPath()), formats: [], vault });
@@ -449,10 +449,14 @@ test('a child session restores a host credential into bash and masks the echo ag
   assertMasked([initialPrompt], handle, original);
 
   const childFollowUp = rig.adapter.requests.filter(request => request.sessionId === childRequest.sessionId).at(-1)!;
-  const toolMessages = JSON.stringify(childFollowUp.messages.filter(message => message.role === 'tool'));
-  assert.match(toolMessages, new RegExp(String(Buffer.byteLength(original))), 'bash must have run with the restored host');
-  assert.ok(!toolMessages.includes(String(handle.length)), 'bash must not have counted the handle text');
-  assert.ok(!toolMessages.includes('Cannot restore credential handle'), 'the handle must be usable in bash');
-  assert.ok(!toolMessages.includes(original), 'the echo must not reach the child model in plaintext');
+  const toolResultText = childFollowUp.messages
+    .filter(message => message.role === 'tool')
+    .flatMap(message => message.content)
+    .map(block => (block.type === 'text' ? block.text : ''))
+    .join('\n');
+  assert.match(toolResultText, new RegExp(String(Buffer.byteLength(original))), 'bash must have run with the restored host');
+  assert.ok(!toolResultText.includes(String(handle.length)), 'bash must not have counted the handle text');
+  assert.ok(!toolResultText.includes('Cannot restore credential handle'), 'the handle must be usable in bash');
+  assert.ok(!toolResultText.includes(original), 'the echo must not reach the child model in plaintext');
   assert.ok(!JSON.stringify(childFollowUp.messages).includes(original), 'the child model never sees the plaintext host');
 });

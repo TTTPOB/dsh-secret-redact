@@ -38,6 +38,7 @@ import { restoreText } from './restore.ts';
 const DEFAULT_STATISTICAL: StatisticalOptions = {
   minLength: 12,
   maxCharsPerToken: 2.5,
+  maxWordyShare: 0.1,
 };
 
 const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
@@ -443,6 +444,8 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     minLength: options.statistical?.minLength ?? DEFAULT_STATISTICAL.minLength,
     maxCharsPerToken:
       options.statistical?.maxCharsPerToken ?? DEFAULT_STATISTICAL.maxCharsPerToken,
+    maxWordyShare:
+      options.statistical?.maxWordyShare ?? DEFAULT_STATISTICAL.maxWordyShare,
   };
   const vault = options.vault;
 
@@ -830,6 +833,8 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
               compiledRules,
               statsOpts,
               false,
+              [],
+              doc?.kind === 'json',
             )) {
               const start = mapSubOffset(leaf, sh.start);
               const end = mapSubOffset(leaf, sh.end);
@@ -998,7 +1003,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     }
 
     if (!overlapsAnySpan(0, str.length, skipSpans)) {
-      for (const sh of collectStatisticalRunHits(str, 0, str, compiledRules, statsOpts, false)) {
+      for (const sh of collectStatisticalRunHits(str, 0, str, compiledRules, statsOpts, false, [], true)) {
         addHit({
           start: sh.start,
           end: sh.end,
