@@ -502,10 +502,51 @@ function isPlausibleYamlKey(rawKey: string): boolean {
   return true;
 }
 
-export function parseYamlDocuments(text: string): ParsedDocument | null {
-  if (looksLikeIniOrToml(text)) return null;
+const YAML_DOC_OR_FENCE_RE = /(?:^|\r?\n)(?:---(?:[ \t\r\n]|$)|```ya?ml\b)/i;
+const YAML_LINE_START_RE = /^(?:[-?](?:[ \t\r]|$)|[!&]\S)/;
+const YAML_KEY_RE = /^(?:(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:|[^:\r\n]+:(?:[ \t\r]|$))/;
 
-  const docs = parseAllDocuments(text, { logLevel: 'silent' });
+// Cheap pre-filter so non-YAML code, logs, and prose skip the YAML parser.
+function looksLikeYaml(text: string): boolean {
+  if (YAML_DOC_OR_FENCE_RE.test(text)) return true;
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    let nl = text.indexOf('\n', pos);
+    if (nl === -1) nl = len;
+    const t = text.slice(pos, nl).trim();
+    pos = nl + 1;
+    if (!t || t.startsWith('#') || t.startsWith('%')) continue;
+    const first = t[0];
+    if (first === '{' || first === '[') return true;
+    if (YAML_LINE_START_RE.test(t) || YAML_KEY_RE.test(t)) return true;
+    return false;
+  }
+  return false;
+}
+
+function isJsonStreamPrefix(text: string, jsonDoc: ParsedDocument): boolean {
+  if (jsonDoc.coveredRanges.length === 0 || YAML_DOC_OR_FENCE_RE.test(text)) return false;
+  const [firstStart, firstEnd] = jsonDoc.coveredRanges[0]!;
+  let p = 0;
+  while (p < firstStart && /\s/.test(text[p]!)) p++;
+  if (p !== firstStart) return false;
+  let next = firstEnd;
+  while (next < text.length && /\s/.test(text[next]!)) next++;
+  return next < text.length && (text[next] === '{' || text[next] === '[');
+}
+
+export function parseYamlDocuments(text: string): ParsedDocument | null {
+  if (looksLikeIniOrToml(text) || !looksLikeYaml(text)) return null;
+
+  const prevStackTraceLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 0;
+  let docs: ReturnType<typeof parseAllDocuments>;
+  try {
+    docs = parseAllDocuments(text, { logLevel: 'silent', prettyErrors: false });
+  } finally {
+    Error.stackTraceLimit = prevStackTraceLimit;
+  }
   const leaves: ParsedLeaf[] = [];
   const scopes: ObjectScope[] = [];
   const coveredRanges: [number, number][] = [];
@@ -982,6 +1023,8 @@ export function parseStructuredDocuments(text: string): ParsedDocument | null {
 
   const iniDoc = parseIniTomlDocuments(text);
   if (iniDoc) return iniDoc;
+
+  if (jsonDoc && isJsonStreamPrefix(text, jsonDoc)) return jsonDoc;
 
   const yamlDoc = parseYamlDocuments(text);
   if (yamlDoc && jsonDoc) {
