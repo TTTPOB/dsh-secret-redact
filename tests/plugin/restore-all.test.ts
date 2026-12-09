@@ -391,3 +391,68 @@ for (const config of [{ preserveHandleTools: ['inspect_payload'] }, { extraPrese
   await waitForIdle(rig.ctx, agent);
   assert.equal(received, handle);
 });
+
+// Evidence: the parent writes a plaintext `user@host` into the delegated prompt; the child sees the
+// handle for it and must still be able to use that handle in bash, ssh and read tools.
+test('a child session restores a host credential into bash and masks the echo again', async (t) => {
+  const original = `Kq${randomBytes(9).toString('base64url')}@build01.local`;
+  const vault = createMemoryVault();
+  const handle = `[::redaction__${vault.put(original)}]`;
+  const redactor = createRedactor({ rules: loadRuleFile(defaultRulesPath()), formats: [], vault });
+
+  const rig = await createDshTestRig({ script: [
+    toolCallResponse('delegate', 'start_probe_child', { prompt: `Connect with ssh ${original} and report the byte count.` }),
+    toolCallResponse('child-bash', 'bash', { description: 'Count the host string', command: `printf '%s' '${handle}' | wc -c` }),
+    textResponse('child finished'),
+    textResponse('parent finished'),
+  ] });
+  t.after(() => rig.dispose());
+  await rig.ctx.plugin(SubagentRuntime, {});
+  rig.ctx.subagents.registerProvider({
+    name: 'probe-spawn',
+    capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
+    inheritsParentContext: false,
+    async prepareContinuable() { return {}; },
+  });
+  wireSecretRedactor(rig.ctx, redactor);
+  rig.ctx.tools.register(defineTool({
+    name: 'start_probe_child',
+    description: 'Delegate a prompt to a fresh child',
+    parameters: { prompt: { type: 'string', required: true } },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      const child = await rig.ctx.subagents.startActivation({
+        provider: 'probe-spawn', delivery: 'caller', label: 'host check',
+        parent: exec.agent!, signal: exec.signal,
+        prompt: [{ type: 'text', text: args.prompt }],
+      });
+      try {
+        return (await child.result).stopReason;
+      } finally {
+        await child.dispose();
+      }
+    },
+  }));
+
+  const parent = await rig.createAgent();
+  parent.followup(startInput(`Use ssh ${original} to check the build host.`));
+  await waitForIdle(rig.ctx, parent);
+
+  const childRequest = rig.adapter.requests.find(request => request.sessionId !== parent.id);
+  assert.ok(childRequest, 'the real child must reach the model');
+  const initialPrompt = childRequest.messages.find((message): message is UserMessage =>
+    message.role === 'user' && message.source.kind === 'user');
+  assert.ok(initialPrompt, 'the subagent manager must deliver the initial prompt');
+  assertMasked([initialPrompt], handle, original);
+
+  const childFollowUp = rig.adapter.requests.filter(request => request.sessionId === childRequest.sessionId).at(-1)!;
+  const toolMessages = JSON.stringify(childFollowUp.messages.filter(message => message.role === 'tool'));
+  assert.match(toolMessages, new RegExp(String(Buffer.byteLength(original))), 'bash must have run with the restored host');
+  assert.ok(!toolMessages.includes(String(handle.length)), 'bash must not have counted the handle text');
+  assert.ok(!toolMessages.includes('Cannot restore credential handle'), 'the handle must be usable in bash');
+  assert.ok(!toolMessages.includes(original), 'the echo must not reach the child model in plaintext');
+  assert.ok(!JSON.stringify(childFollowUp.messages).includes(original), 'the child model never sees the plaintext host');
+});

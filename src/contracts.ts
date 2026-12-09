@@ -186,8 +186,13 @@ export interface CreateRedactorOptions {
   statistical?: Partial<StatisticalOptions>
 }
 
-/** Shell-safe charset for values restored into bash commands. */
-export const SHELL_SAFE = /^[A-Za-z0-9._~+/=-]+$/
+/**
+ * Shell-safe charset for values restored into bash commands: characters that stay inert inside an
+ * ordinary unquoted bash word. `@ : , % ~ + / = . _ -` need no quoting (`@` only counts after `$`,
+ * `%` and `:` only inside expansions), so host and user values such as `user@host` stay usable.
+ * Quoting, expansion, globbing and command separators stay out.
+ */
+export const SHELL_SAFE = /^[A-Za-z0-9+\/:,@%\-._=~]+$/
 
 /** Complete handle: `[::redaction__<16+ lower hex>]`. */
 export const HANDLE_PATTERN = /\[::redaction__([0-9a-f]{16,})\]/g

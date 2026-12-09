@@ -17,6 +17,7 @@ import { compileRules, matchPathSegments, normalizeKey } from './rules.ts';
 import type { CompiledRules, DocumentPathStep } from './rules.ts';
 import {
   PLACEHOLDER_RE,
+  collectDigestContextSpans,
   collectPlaceholderSpans,
   collectSkipSpans,
   evaluateStatisticalCandidate,
@@ -42,6 +43,10 @@ const UPPER_ENV_RE = /^[A-Z][A-Z0-9_]*$/;
 const MIN_SESSION_PROPAGATE_LEN = 4;
 const MIN_GLOBAL_PROPAGATE_LEN = 8;
 const HANDLE_PREFIX = '[::redaction__';
+
+/** Keys whose value is an attachment reference the Host resolves to a stored object. */
+const ATTACHMENT_ID_KEY = 'attachment_id';
+const ATTACHMENT_BLOCK_KEY = 'attachment';
 
 const LAYER_PRIORITY: Record<DetectionLayer, number> = {
   field: 4,
@@ -69,6 +74,9 @@ interface JsonLeafTarget {
   text: string;
   handleSpans: Span[];
   placeholderSpans: Span[];
+  digestSpans: Span[];
+  /** Attachment reference: no detection layer or known-value propagation may rewrite it. */
+  protectedRef?: true;
   hits: InternalHit[];
 }
 
@@ -988,6 +996,11 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     return rawHits;
   }
 
+  /** Rewriting one of these leaves breaks the Host-side lookup of the stored object. */
+  function isAttachmentReferenceKey(normKey: string | undefined): boolean {
+    return normKey === ATTACHMENT_ID_KEY || normKey === ATTACHMENT_BLOCK_KEY;
+  }
+
   function collectJsonValueTargets(
     node: JsonValue,
     path: DocumentPathStep[],
@@ -995,31 +1008,52 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     normKey: string | undefined,
     enclosingScopeLower: string | undefined,
     targets: JsonLeafTarget[],
+    protectedRef = false,
   ): void {
     if (typeof node === 'string') {
       const handleSpans = collectExistingHandleSpans(node);
       const placeholderSpans = collectPlaceholderSpans(node);
-      const hits = detectJsonLeafHits(
-        node,
-        path,
-        rawKey,
-        normKey,
-        enclosingScopeLower,
+      const digestSpans = collectDigestContextSpans(node, compiledRules);
+      const hits = protectedRef
+        ? []
+        : detectJsonLeafHits(
+            node,
+            path,
+            rawKey,
+            normKey,
+            enclosingScopeLower,
+            handleSpans,
+            placeholderSpans,
+          );
+      targets.push({
+        text: node,
         handleSpans,
         placeholderSpans,
-      );
-      targets.push({ text: node, handleSpans, placeholderSpans, hits });
+        digestSpans,
+        ...(protectedRef ? { protectedRef: true as const } : {}),
+        hits,
+      });
       return;
     }
 
     // Booleans are never credentials; masking `true` would also propagate to every `true` in the result.
     if (typeof node === 'number') {
       const text = String(node);
-      const field = matchLeafFieldRule({ path, rawKey, normKey }, compiledRules);
+      const field = protectedRef
+        ? undefined
+        : matchLeafFieldRule({ path, rawKey, normKey }, compiledRules);
       const hits: InternalHit[] = field
         ? [{ start: 0, end: text.length, value: text, layer: 'field', ruleId: field.ruleId }]
         : [];
-      targets.push({ text, nonString: true, handleSpans: [], placeholderSpans: [], hits });
+      targets.push({
+        text,
+        nonString: true,
+        handleSpans: [],
+        placeholderSpans: [],
+        digestSpans: [],
+        ...(protectedRef ? { protectedRef: true as const } : {}),
+        hits,
+      });
       return;
     }
 
@@ -1037,6 +1071,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           normKey,
           enclosingScopeLower,
           targets,
+          protectedRef,
         );
       }
       return;
@@ -1056,7 +1091,15 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           normKey: nk,
           siblings: childSiblings,
         };
-        collectJsonValueTargets(v, [...path, step], k, nk, objScopeLower, targets);
+        collectJsonValueTargets(
+          v,
+          [...path, step],
+          k,
+          nk,
+          objScopeLower,
+          targets,
+          protectedRef || isAttachmentReferenceKey(nk),
+        );
       }
     }
   }
@@ -1145,6 +1188,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     hits: InternalHit[],
     handleSpans: Span[],
     placeholderSpans: Span[],
+    digestSpans: Span[],
     sortedKnown: string[],
   ): void {
     if (text.length === 0 || sortedKnown.length === 0) return;
@@ -1159,6 +1203,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
         if (
           !overlapsAnySpan(idx, end, handleSpans) &&
           !overlapsAnySpan(idx, end, placeholderSpans) &&
+          !overlapsAnySpan(idx, end, digestSpans) &&
           !isCoveredByAnySpan(idx, end, existingHitSpans)
         ) {
           hits.push({
@@ -1266,12 +1311,19 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
       outTexts === undefined
         ? parts.texts.map((t) => {
             if (t.length === 0) {
-              return { text: t, handleSpans: [], placeholderSpans: [], hits: [] as InternalHit[] };
+              return {
+                text: t,
+                handleSpans: [],
+                placeholderSpans: [],
+                digestSpans: [],
+                hits: [] as InternalHit[],
+              };
             }
             const handleSpans = collectExistingHandleSpans(t);
             const placeholderSpans = collectPlaceholderSpans(t);
+            const digestSpans = collectDigestContextSpans(t, compiledRules);
             const hits = collectDetectionHits(t, 0, handleSpans);
-            return { text: t, handleSpans, placeholderSpans, hits };
+            return { text: t, handleSpans, placeholderSpans, digestSpans, hits };
           })
         : [];
 
@@ -1298,15 +1350,19 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
 
     if (outTexts === undefined) {
       outTexts = textTargets.map((tt) => {
-        applyKnownPropagation(tt.text, tt.hits, tt.handleSpans, tt.placeholderSpans, sortedKnown);
+        applyKnownPropagation(tt.text, tt.hits, tt.handleSpans, tt.placeholderSpans, tt.digestSpans, sortedKnown);
         return projectTextHits(tt.text, tt.hits, allHits);
       });
     }
 
     let changedScalarType = false;
     const leafReplacements: (string | undefined)[] = valueLeafTargets.map((lt) => {
+      if (lt.protectedRef) {
+        lt.hits.length = 0;
+        return undefined;
+      }
       if (!lt.nonString) {
-        applyKnownPropagation(lt.text, lt.hits, lt.handleSpans, lt.placeholderSpans, sortedKnown);
+        applyKnownPropagation(lt.text, lt.hits, lt.handleSpans, lt.placeholderSpans, lt.digestSpans, sortedKnown);
       } else {
         if (lt.hits.length === 0 && knownSet.has(lt.text)) {
           lt.hits.push({ start: 0, end: lt.text.length, value: lt.text, layer: 'known', ruleId: 'known:vault' });

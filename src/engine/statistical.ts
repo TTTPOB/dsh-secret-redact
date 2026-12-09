@@ -40,6 +40,9 @@ const UUID_RE =
 const GIT_SHA1_RE = /^[0-9a-f]{40}$/i;
 const SHA256_DIGEST_RE = /^@?sha256:[0-9a-f]{64}$/i;
 const SHA512_INTEGRITY_RE = /^sha512-[A-Za-z0-9+/]+=*$/i;
+/** A path leaf name that is a hex content address (md5/sha1/sha256/sha512 length). */
+const HEX_OBJECT_NAME_RE = /^[0-9a-f]{24,}$/;
+
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
 const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
 export const PLACEHOLDER_RE =
@@ -119,6 +122,38 @@ export function collectSkipSpans(
     }
   }
 
+  return spans;
+}
+
+/**
+ * Contexts where substring propagation must not substitute a known value. Detection
+ * already exempts digests (`sha256:`, `@sha256:`, npm integrity) and whole file paths;
+ * propagation matches substrings, so it needs the same exemptions plus the leaf name of
+ * a content-addressed object path (`<dir>/<2 hex>/<64 hex>`), where a long hex names an
+ * immutable object rather than a credential.
+ */
+export function collectDigestContextSpans(
+  text: string,
+  compiledRules: CompiledRules,
+): Span[] {
+  const spans = collectSkipSpans(text, compiledRules.notSecretFormats);
+  const tokenRe = /[^\s]+/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(text)) !== null) {
+    const token = m[0];
+    let s = 0;
+    let e = token.length;
+    while (s < e && ["'", '(', '`', '"'].includes(token[s]!)) s++;
+    while (e > s && [")", "]", ">", ",", ";", "'", '"', '`'].includes(token[e - 1]!)) e--;
+    const tokenText = token.slice(s, e);
+    if (!isFilePathLike(tokenText)) continue;
+    const slash = tokenText.lastIndexOf('/');
+    const leaf = tokenText.slice(slash + 1);
+    if (HEX_OBJECT_NAME_RE.test(leaf)) {
+      const start = m.index + s + slash + 1;
+      spans.push({ start, end: start + leaf.length });
+    }
+  }
   return spans;
 }
 
@@ -598,6 +633,10 @@ function scanUrlPathAndQuery(
   }
 }
 
+function isQuote(ch: string | undefined): boolean {
+  return ch === '"' || ch === "'" || ch === '`';
+}
+
 function stripOuterWrapperDelimiters(
   text: string,
   start: number,
@@ -646,6 +685,28 @@ function stripOuterWrapperDelimiters(
       changed = true;
       continue;
     }
+    // Escaped quote wrapper: `token=\"secret\"` in shell or log text. The quotes and the
+    // backslashes that escape them are syntax around the value, never part of the interval.
+    if (
+      e - s >= 4 &&
+      first === '\\' &&
+      isQuote(text[s + 1]) &&
+      text[s + 1] === last &&
+      text[e - 2] === '\\'
+    ) {
+      s += 2;
+      e -= 2;
+      quoted = true;
+      changed = true;
+      continue;
+    }
+    // Unpaired escaped quote opener in a broken fragment (`\"secret").
+    if (first === '\\' && isQuote(text[s + 1])) {
+      s += 2;
+      quoted = true;
+      changed = true;
+      continue;
+    }
     // Unpaired leading/trailing bracket or quote in broken JSON/YAML fragments.
     // Do not strip a trailing closer if its matching opener appears inside the token (e.g. `sshd[123]`).
     if (first === '(' || first === '[' || first === '{' || first === '<' || first === '"' || first === "'") {
@@ -663,6 +724,9 @@ function stripOuterWrapperDelimiters(
       last === "'"
     ) {
       e--;
+      // The closer was escaped (`…\"`): its backslash is quoting too, so the interval must
+      // not end with a dangling escape.
+      if (e > s && text[e - 1] === '\\') e--;
       changed = true;
       continue;
     }
