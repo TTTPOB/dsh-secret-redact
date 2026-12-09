@@ -49,31 +49,10 @@ const HANDLE_PREFIX = '[::redaction__';
 const PARAMETER_EXPANSION_RE =
   /\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?::[-=]([^}\r\n]*))?\}/gd;
 const NON_WS_TOKEN_RE = /\S+/g;
-const scanRegexCache = new WeakMap<RegExp, RegExp>();
-const exactRegexCache = new WeakMap<RegExp, RegExp>();
 
-function getScanRegex(base: RegExp): RegExp {
-  if (base.global && base.hasIndices) return base;
-  let cached = scanRegexCache.get(base);
-  if (!cached) {
-    const rawFlags = base.flags;
-    const withG = rawFlags.includes('g') ? rawFlags : rawFlags + 'g';
-    const withD = withG.includes('d') ? withG : withG + 'd';
-    cached = new RegExp(base.source, withD);
-    scanRegexCache.set(base, cached);
-  }
-  return cached;
-}
+/** A notSecret format compiled by compileRules: `regex` scans (flags g and d), `exactRegex` matches a whole string. */
+type NotSecretFormat = { id: string; regex: RegExp; exactRegex: RegExp };
 
-function getExactRegex(fmt: { regex: RegExp; exactRegex?: RegExp }): RegExp {
-  if (fmt.exactRegex) return fmt.exactRegex;
-  let cached = exactRegexCache.get(fmt.regex);
-  if (!cached) {
-    cached = new RegExp(`^(?:${fmt.regex.source})$`, fmt.regex.flags.replace(/[gd]/g, ''));
-    exactRegexCache.set(fmt.regex, cached);
-  }
-  return cached;
-}
 export const PLACEHOLDER_RE =
   /^(?:<[A-Z][A-Z0-9_]*>|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{\s*[A-Za-z0-9_.-]+\s*\}\})$/;
 const PLACEHOLDER_SPAN_RE =
@@ -113,7 +92,7 @@ const FILE_EXT_RE =
 
 export function collectSkipSpans(
   text: string,
-  notSecretFormats: { id: string; regex: RegExp; exactRegex?: RegExp }[],
+  notSecretFormats: NotSecretFormat[],
 ): Span[] {
   const spans: Span[] = [];
 
@@ -129,7 +108,7 @@ export function collectSkipSpans(
   }
 
   for (const fmt of notSecretFormats) {
-    const re = getScanRegex(fmt.regex);
+    const re = fmt.regex;
     re.lastIndex = 0;
     while ((m = re.exec(text)) !== null) {
       if (m[0].length === 0) {
@@ -339,8 +318,6 @@ const KNOWN_DEV_CHUNKS = new Set([
   'i18n', 'l10n', 'ec2', 'rds', 'sqs', 'sns', 'iam', 'cdn', 'jvm', 'gpt',
 ]);
 
-
-
 function isDecomposableIdentifier(s: string): boolean {
   if (!/^[A-Za-z0-9_.-]+$/.test(s)) return false;
 
@@ -392,22 +369,13 @@ function isDecomposableIdentifier(s: string): boolean {
 
 const SHORT_DIGITS_RE = /^\d{1,4}$/;
 
-/**
- * Compute the fraction of alphanumeric characters belonging to word-like segments
- * (short <=4-digit numbers or segments whose cl100k token efficiency reaches maxCharsPerToken).
- * Punctuation is excluded so a single unfamiliar abbreviation or separator does not pull down
- * the whole identifier. Returns null when the candidate contains no alphanumeric characters.
- */
 export interface WordyRunStats {
+  /** Share of alphanumeric characters that sit in word-like segments. */
   wordyShare: number;
+  /** Longest stretch of non-word segments, joined across single `-` or `_`. */
   maxNonWordyRunLength: number;
 }
 
-/**
- * Summarize alphanumeric segment wordiness across a candidate, ignoring punctuation.
- * A segment is wordy if it is a <=4-digit number or its cl100k token efficiency reaches
- * maxCharsPerToken. Returns null when the candidate contains no alphanumeric characters.
- */
 const ALNUM_RUN_RE = /[A-Za-z0-9]+/g;
 
 /**
@@ -468,17 +436,13 @@ export function analyzeWordyRuns(candidate: string, maxCharsPerToken: number): W
   };
 }
 
-export function computeWordyShare(candidate: string, maxCharsPerToken: number): number | null {
-  return analyzeWordyRuns(candidate, maxCharsPerToken)?.wordyShare ?? null;
-}
-
 /** True when a rule file exempts this exact string as a known identifier shape. */
 export function matchesNotSecretShape(
   value: string,
-  notSecretFormats: { id: string; regex: RegExp; exactRegex?: RegExp }[],
+  notSecretFormats: NotSecretFormat[],
 ): boolean {
   for (const fmt of notSecretFormats) {
-    if (getExactRegex(fmt).test(value)) return true;
+    if (fmt.exactRegex.test(value)) return true;
   }
   return false;
 }
@@ -492,7 +456,7 @@ export function evaluateStatisticalCandidate(
   options: {
     isAssignmentRhs: boolean;
     statsOpts: StatisticalOptions;
-    notSecretFormats: { id: string; regex: RegExp; exactRegex?: RegExp }[];
+    notSecretFormats: NotSecretFormat[];
     /** True when the candidate was cut out of a longer token by splitStructuralRuns. */
     isFragment?: boolean;
   },
