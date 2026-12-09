@@ -48,9 +48,10 @@ const MIN_SESSION_PROPAGATE_LEN = 4;
 const MIN_GLOBAL_PROPAGATE_LEN = 8;
 const HANDLE_PREFIX = '[::redaction__';
 
-/** Keys whose value is an attachment reference the Host resolves to a stored object. */
+/** Keys and value shape of a Host attachment reference verified against stored objects. */
 const ATTACHMENT_ID_KEY = 'attachment_id';
-const ATTACHMENT_BLOCK_KEY = 'attachment';
+const ATTACHMENT_ID_VALUE_RE = /^sha256:[0-9a-f]{64}$/;
+const IMAGE_REF_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 const LAYER_PRIORITY: Record<DetectionLayer, number> = {
   field: 4,
@@ -1024,9 +1025,43 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     return rawHits;
   }
 
-  /** Rewriting one of these leaves breaks the Host-side lookup of the stored object. */
-  function isAttachmentReferenceKey(normKey: string | undefined): boolean {
-    return normKey === ATTACHMENT_ID_KEY || normKey === ATTACHMENT_BLOCK_KEY;
+  /**
+   * Return the normalized keys of Host-verified attachment reference fields on this object,
+   * so only the attachment identity and verified metadata stay verbatim while sibling fields
+   * (such as credentials or URLs) are still scanned.
+   */
+  function protectedAttachmentRefKeys(obj: { [key: string]: JsonValue }): Set<string> | undefined {
+    let hasValidId = false;
+    let hasMediaType = false;
+    let hasBytes = false;
+    let hasWidth = false;
+    let hasHeight = false;
+    for (const [k, v] of Object.entries(obj)) {
+      const nk = normalizeKey(k);
+      if (nk === ATTACHMENT_ID_KEY && typeof v === 'string' && ATTACHMENT_ID_VALUE_RE.test(v)) {
+        hasValidId = true;
+      } else if (nk === 'media_type' && typeof v === 'string' && IMAGE_REF_MEDIA_TYPES.has(v)) {
+        hasMediaType = true;
+      } else if (nk === 'bytes' && typeof v === 'number') {
+        hasBytes = true;
+      } else if (nk === 'width' && typeof v === 'number') {
+        hasWidth = true;
+      } else if (nk === 'height' && typeof v === 'number') {
+        hasHeight = true;
+      }
+    }
+    if (!hasValidId) return undefined;
+    const keys = new Set<string>([ATTACHMENT_ID_KEY]);
+    if (hasMediaType) keys.add('media_type');
+    if (hasBytes) keys.add('bytes');
+    if (hasWidth) keys.add('width');
+    if (hasHeight) keys.add('height');
+    // FileAttachmentRef verifies `name` (`ref.name === fileLeafName(ref.name)`), whereas
+    // ImageAttachmentRef preserves `name` as unverified display text.
+    if (!hasMediaType && !hasWidth && !hasHeight && hasBytes) {
+      keys.add('name');
+    }
+    return keys;
   }
 
   function collectJsonValueTargets(
@@ -1099,7 +1134,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           normKey,
           enclosingScopeLower,
           targets,
-          protectedRef,
+          false,
         );
       }
       return;
@@ -1107,6 +1142,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
 
     if (node !== null && typeof node === 'object') {
       const objScopeLower = buildObjectScopeLower(node);
+      const protectedKeys = protectedAttachmentRefKeys(node);
       for (const [k, v] of Object.entries(node)) {
         if (v === undefined) continue;
         const nk = normalizeKey(k);
@@ -1119,6 +1155,10 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           normKey: nk,
           siblings: childSiblings,
         };
+        const isProtectedScalar =
+          protectedKeys !== undefined &&
+          protectedKeys.has(nk) &&
+          (typeof v === 'string' || typeof v === 'number');
         collectJsonValueTargets(
           v,
           [...path, step],
@@ -1126,7 +1166,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           nk,
           objScopeLower,
           targets,
-          protectedRef || isAttachmentReferenceKey(nk),
+          isProtectedScalar,
         );
       }
     }

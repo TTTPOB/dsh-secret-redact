@@ -673,10 +673,9 @@ it('never rewrites attachment references inside structured results', () => {
   const vault = createMemoryVault();
   const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
   const digest = randomBytes(32).toString('hex');
+  const fileDigest = randomBytes(32).toString('hex');
   vault.put(digest);
-  // Attachment ids are opaque handles the Host resolves; they may look random and be known already.
-  const opaque = `att_${randomBytes(12).toString('base64url')}`;
-  vault.put(opaque);
+  vault.put(fileDigest);
 
   const payload = {
     path: `/home/u/.dsh/attachments/v1/objects/${digest.slice(0, 2)}/${digest}`,
@@ -687,10 +686,10 @@ it('never rewrites attachment references inside structured results', () => {
       width: 2,
       height: 2,
     },
-    file: { attachmentId: opaque, name: 'notes.md', bytes: 8 },
+    file: { attachmentId: `sha256:${fileDigest}`, name: 'notes.md', bytes: 8 },
     content: [
       { type: 'image', attachment: { attachmentId: `sha256:${digest}`, mediaType: 'image/png' } },
-      { type: 'file', attachment: { attachmentId: opaque, name: 'notes.md', bytes: 8 } },
+      { type: 'file', attachment: { attachmentId: `sha256:${fileDigest}`, name: 'notes.md', bytes: 8 } },
     ],
   };
 
@@ -698,9 +697,62 @@ it('never rewrites attachment references inside structured results', () => {
   assert.deepEqual(res.parts.values[0], payload);
   assert.deepEqual(res.hits, []);
 
-  // The same value is still masked everywhere else.
-  const elsewhere = redactor.redact(`token=${opaque}`, { sessionId: 'att-elsewhere' });
-  assert.ok(!elsewhere.text.includes(opaque));
+  // The same digest is still masked outside content-addressed contexts.
+  const elsewhere = redactor.redact(`token=${digest}`, { sessionId: 'att-elsewhere' });
+  assert.ok(!elsewhere.text.includes(digest));
+});
+
+it('masks sensitive sibling fields inside an attachment object while keeping verified ref fields intact', () => {
+  const vault = createMemoryVault();
+  const rules = baseRules();
+  rules.generic.keys.push('token');
+  const redactor = createRedactor({ rules, formats: [], vault });
+  const digest = randomBytes(32).toString('hex');
+  vault.put(digest);
+
+  // Teach the session a numeric secret matching `bytes` to verify verified metadata stays untouched.
+  redactor.redactResult({ texts: [], values: [{ password: 4096 }] }, { sessionId: 'att-sibling' });
+
+  const shortPassword = randomBytes(4).toString('hex');
+  const tokenSecret = randomBytes(12).toString('base64url');
+  const urlPassword = randomBytes(8).toString('hex');
+  const nonShaId = `att_${randomBytes(12).toString('base64url')}`;
+  vault.put(nonShaId);
+
+  const payload = {
+    attachment: {
+      attachmentId: `sha256:${digest}`,
+      mediaType: 'image/png',
+      bytes: 4096,
+      width: 128,
+      height: 64,
+      password: shortPassword,
+      token: tokenSecret,
+      url: `https://svc:${urlPassword}@files.example.com/item`,
+      nested: { password: shortPassword },
+    },
+    nonHostRef: {
+      attachmentId: nonShaId,
+      password: shortPassword,
+    },
+  };
+
+  const res = redactor.redactResult({ texts: [], values: [payload] }, { sessionId: 'att-sibling' });
+  const out = res.parts.values[0] as typeof payload;
+  assert.equal(out.attachment.attachmentId, `sha256:${digest}`);
+  assert.equal(out.attachment.mediaType, 'image/png');
+  assert.equal(out.attachment.bytes, 4096);
+  assert.equal(out.attachment.width, 128);
+  assert.equal(out.attachment.height, 64);
+  assert.notEqual(out.attachment.password, shortPassword);
+  assert.equal(redactor.restore(out.attachment.password).value, shortPassword);
+  assert.notEqual(out.attachment.token, tokenSecret);
+  assert.equal(redactor.restore(out.attachment.token).value, tokenSecret);
+  assert.ok(!out.attachment.url.includes(urlPassword));
+  assert.equal(redactor.restore(out.attachment.url).value, payload.attachment.url);
+  assert.notEqual(out.attachment.nested.password, shortPassword);
+  assert.notEqual(out.nonHostRef.attachmentId, nonShaId);
+  assert.notEqual(out.nonHostRef.password, shortPassword);
 });
 
 it('keeps a masked interval inside escaped quoting instead of swallowing the quotes', () => {
