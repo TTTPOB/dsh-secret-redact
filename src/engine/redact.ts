@@ -1112,16 +1112,28 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     return tokens === 1 || lower.length / tokens >= 2.5;
   }
 
+  // Values learned in an earlier session are propagated only when the current detector
+  // would still flag them on their own: same length floor, same exemptions and negative
+  // evidence (DSH and provider identifiers, npm names, versioned names, paths, code
+  // identifiers, placeholders). Otherwise a value that was misjudged by an older build
+  // keeps spreading into every session forever. Statistical propagation also requires a
+  // single compact value: a stored slice that spans several source tokens (quotes,
+  // brackets, separators) is a fragment of text, not a credential.
   function isGlobalCandidate(value: string): boolean {
     const cached = globalConfidence.get(value);
     if (cached !== undefined) return cached;
+    // The statistical branch reuses the configured statistical options, so a value the current
+    // detector would not flag on its own is never propagated. The format branch keeps the
+    // historical short-value floor: a stored value that fully matches a credential format
+    // stays sensitive regardless of its length.
     const eligible = value.length >= MIN_GLOBAL_PROPAGATE_LEN && !isReservedPropagationValue(value) &&
       !isCommonWord(value) && (
-        evaluateStatisticalCandidate(value, {
-          isAssignmentRhs: false,
-          statsOpts: { ...statsOpts, minLength: MIN_GLOBAL_PROPAGATE_LEN },
-          notSecretFormats: compiledRules.notSecretFormats,
-        }) !== null ||
+        (!isStructuralFragment(value) &&
+          evaluateStatisticalCandidate(value, {
+            isAssignmentRhs: false,
+            statsOpts,
+            notSecretFormats: compiledRules.notSecretFormats,
+          }) !== null) ||
         scanFormatsWithScope(value, value.toLowerCase(), [])
           .some((h) => h.start === 0 && h.end === value.length)
       );
