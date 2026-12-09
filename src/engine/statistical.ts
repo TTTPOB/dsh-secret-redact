@@ -45,6 +45,35 @@ const HEX_OBJECT_NAME_RE = /^[0-9a-f]{24,}$/;
 
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
 const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
+const HANDLE_PREFIX = '[::redaction__';
+const PARAMETER_EXPANSION_RE =
+  /\$\{[A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?::[-=]([^}\r\n]*))?\}/gd;
+const NON_WS_TOKEN_RE = /\S+/g;
+const scanRegexCache = new WeakMap<RegExp, RegExp>();
+const exactRegexCache = new WeakMap<RegExp, RegExp>();
+
+function getScanRegex(base: RegExp): RegExp {
+  if (base.global && base.hasIndices) return base;
+  let cached = scanRegexCache.get(base);
+  if (!cached) {
+    const rawFlags = base.flags;
+    const withG = rawFlags.includes('g') ? rawFlags : rawFlags + 'g';
+    const withD = withG.includes('d') ? withG : withG + 'd';
+    cached = new RegExp(base.source, withD);
+    scanRegexCache.set(base, cached);
+  }
+  return cached;
+}
+
+function getExactRegex(fmt: { regex: RegExp; exactRegex?: RegExp }): RegExp {
+  if (fmt.exactRegex) return fmt.exactRegex;
+  let cached = exactRegexCache.get(fmt.regex);
+  if (!cached) {
+    cached = new RegExp(`^(?:${fmt.regex.source})$`, fmt.regex.flags.replace(/[gd]/g, ''));
+    exactRegexCache.set(fmt.regex, cached);
+  }
+  return cached;
+}
 export const PLACEHOLDER_RE =
   /^(?:<[A-Z][A-Z0-9_]*>|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{\s*[A-Za-z0-9_.-]+\s*\}\})$/;
 const PLACEHOLDER_SPAN_RE =
@@ -84,7 +113,7 @@ const FILE_EXT_RE =
 
 export function collectSkipSpans(
   text: string,
-  notSecretFormats: { id: string; regex: RegExp }[],
+  notSecretFormats: { id: string; regex: RegExp; exactRegex?: RegExp }[],
 ): Span[] {
   const spans: Span[] = [];
 
@@ -100,9 +129,7 @@ export function collectSkipSpans(
   }
 
   for (const fmt of notSecretFormats) {
-    const rawFlags = fmt.regex.flags;
-    const flagsWithD = rawFlags.includes('d') ? rawFlags : rawFlags + 'd';
-    const re = new RegExp(fmt.regex.source, flagsWithD);
+    const re = getScanRegex(fmt.regex);
     re.lastIndex = 0;
     while ((m = re.exec(text)) !== null) {
       if (m[0].length === 0) {
@@ -137,9 +164,9 @@ export function collectDigestContextSpans(
   compiledRules: CompiledRules,
 ): Span[] {
   const spans = collectSkipSpans(text, compiledRules.notSecretFormats);
-  const tokenRe = /[^\s]+/g;
+  NON_WS_TOKEN_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = tokenRe.exec(text)) !== null) {
+  while ((m = NON_WS_TOKEN_RE.exec(text)) !== null) {
     const token = m[0];
     let s = 0;
     let e = token.length;
@@ -157,9 +184,42 @@ export function collectDigestContextSpans(
   return spans;
 }
 
+export function mergeSortedSpans(spans: readonly Span[]): Span[] {
+  if (spans.length <= 1) return spans.slice();
+  const sorted = spans.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Span[] = [{ start: sorted[0]!.start, end: sorted[0]!.end }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (cur.start <= prev.end) {
+      if (cur.end > prev.end) prev.end = cur.end;
+    } else {
+      merged.push({ start: cur.start, end: cur.end });
+    }
+  }
+  return merged;
+}
+
 export function overlapsAnySpan(start: number, end: number, spans: Span[]): boolean {
   for (const s of spans) {
     if (start < s.end && end > s.start) return true;
+  }
+  return false;
+}
+
+function overlapsMergedSpan(start: number, end: number, merged: Span[]): boolean {
+  let lo = 0;
+  let hi = merged.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const s = merged[mid]!;
+    if (end <= s.start) {
+      hi = mid - 1;
+    } else if (start >= s.end) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
   }
   return false;
 }
@@ -415,11 +475,10 @@ export function computeWordyShare(candidate: string, maxCharsPerToken: number): 
 /** True when a rule file exempts this exact string as a known identifier shape. */
 export function matchesNotSecretShape(
   value: string,
-  notSecretFormats: { id: string; regex: RegExp }[],
+  notSecretFormats: { id: string; regex: RegExp; exactRegex?: RegExp }[],
 ): boolean {
   for (const fmt of notSecretFormats) {
-    const re = new RegExp(`^(?:${fmt.regex.source})$`, fmt.regex.flags.replace(/g/g, ''));
-    if (re.test(value)) return true;
+    if (getExactRegex(fmt).test(value)) return true;
   }
   return false;
 }
@@ -433,23 +492,26 @@ export function evaluateStatisticalCandidate(
   options: {
     isAssignmentRhs: boolean;
     statsOpts: StatisticalOptions;
-    notSecretFormats: { id: string; regex: RegExp }[];
+    notSecretFormats: { id: string; regex: RegExp; exactRegex?: RegExp }[];
     /** True when the candidate was cut out of a longer token by splitStructuralRuns. */
     isFragment?: boolean;
   },
 ): { ruleId: string } | null {
-  if (candidate.length === 0) return null;
+  if (candidate.length === 0 || candidate.length < options.statsOpts.minLength) return null;
   if (!PRINTABLE_ASCII_RE.test(candidate)) return null;
-  if (HANDLE_EXACT_RE.test(candidate)) return null;
-  if (PLACEHOLDER_RE.test(candidate)) return null;
+  if (candidate.startsWith(HANDLE_PREFIX) && HANDLE_EXACT_RE.test(candidate)) return null;
+  if (
+    (candidate[0] === '<' || candidate[0] === '$' || candidate[0] === '{') &&
+    PLACEHOLDER_RE.test(candidate)
+  ) {
+    return null;
+  }
 
   if (UUID_RE.test(candidate)) return null;
 
   // A statistical candidate is one compact value; whitespace means the span covers
   // several words (a model name, a log phrase), not one opaque secret.
   if (/\s/.test(candidate)) return null;
-
-  if (candidate.length < options.statsOpts.minLength) return null;
   if (
     GIT_SHA1_RE.test(candidate) ||
     SHA256_DIGEST_RE.test(candidate) ||
@@ -1020,11 +1082,11 @@ export function scanUnstructuredCandidates(
       i++;
     }
     const tokEnd = i;
-    if (overlapsAnySpan(tokStart, tokEnd, skipSpans)) continue;
+    if (overlapsMergedSpan(tokStart, tokEnd, skipSpans)) continue;
 
     const stripped = stripOuterWrapperDelimiters(text, tokStart, tokEnd);
     if (stripped.end <= stripped.start) continue;
-    if (overlapsAnySpan(stripped.start, stripped.end, skipSpans)) continue;
+    if (overlapsMergedSpan(stripped.start, stripped.end, skipSpans)) continue;
 
     const rawTok = text.slice(tokStart, tokEnd);
     const rawNoTrail = rawTok.replace(/[,;.)]+$/, '');
@@ -1042,7 +1104,7 @@ export function scanUnstructuredCandidates(
         const rhsStripped = stripOuterWrapperDelimiters(text, rhsRawStart, rhsRawEnd);
         if (
           rhsStripped.end > rhsStripped.start &&
-          !overlapsAnySpan(rhsStripped.start, rhsStripped.end, skipSpans)
+          !overlapsMergedSpan(rhsStripped.start, rhsStripped.end, skipSpans)
         ) {
           const rhs = text.slice(rhsStripped.start, rhsStripped.end);
           hits.push(

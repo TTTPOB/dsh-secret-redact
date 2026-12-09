@@ -218,7 +218,7 @@ export interface CompiledRules {
   cliFlags: (CliFlagRule & { ruleId: string })[];
   wholeFiles: CompiledWholeFileRule[];
   notSecretKeys: Set<string>;
-  notSecretFormats: { id: string; regex: RegExp }[];
+  notSecretFormats: { id: string; regex: RegExp; exactRegex: RegExp }[];
 }
 
 export function compileRules(rules: RuleFile): CompiledRules {
@@ -282,10 +282,16 @@ export function compileRules(rules: RuleFile): CompiledRules {
     }
   }
 
-  const notSecretFormats = (rules.notSecret?.formats ?? []).map((f) => ({
-    id: f.id,
-    regex: new RegExp(f.pattern, ensureGlobalFlag(f.flags)),
-  }));
+  const notSecretFormats = (rules.notSecret?.formats ?? []).map((f) => {
+    const globalFlags = ensureGlobalFlag(f.flags);
+    const scanFlags = globalFlags.includes('d') ? globalFlags : globalFlags + 'd';
+    const exactFlags = globalFlags.replace(/[gd]/g, '');
+    return {
+      id: f.id,
+      regex: new RegExp(f.pattern, scanFlags),
+      exactRegex: new RegExp(`^(?:${f.pattern})$`, exactFlags),
+    };
+  });
 
   return {
     genericKeys,

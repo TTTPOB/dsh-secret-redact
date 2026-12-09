@@ -42,6 +42,7 @@ const DEFAULT_STATISTICAL: StatisticalOptions = {
 };
 
 const HANDLE_EXACT_RE = new RegExp(`^${HANDLE_PATTERN.source}$`);
+const HANDLE_GLOBAL_RE = new RegExp(HANDLE_PATTERN.source, 'g');
 const UPPER_ENV_RE = /^[A-Z][A-Z0-9_]*$/;
 const MIN_SESSION_PROPAGATE_LEN = 4;
 const MIN_GLOBAL_PROPAGATE_LEN = 8;
@@ -98,9 +99,9 @@ const SET_COOKIE_ATTRS = new Set([
 
 function collectExistingHandleSpans(text: string): Span[] {
   const spans: Span[] = [];
-  const re = new RegExp(HANDLE_PATTERN.source, 'g');
+  HANDLE_GLOBAL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
+  while ((m = HANDLE_GLOBAL_RE.exec(text)) !== null) {
     spans.push({ start: m.index, end: m.index + m[0].length });
   }
   return spans;
