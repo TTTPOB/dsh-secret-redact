@@ -633,6 +633,10 @@ function scanUrlPathAndQuery(
   }
 }
 
+function isQuote(ch: string | undefined): boolean {
+  return ch === '"' || ch === "'" || ch === '`';
+}
+
 function stripOuterWrapperDelimiters(
   text: string,
   start: number,
@@ -681,6 +685,28 @@ function stripOuterWrapperDelimiters(
       changed = true;
       continue;
     }
+    // Escaped quote wrapper: `token=\"secret\"` in shell or log text. The quotes and the
+    // backslashes that escape them are syntax around the value, never part of the interval.
+    if (
+      e - s >= 4 &&
+      first === '\\' &&
+      isQuote(text[s + 1]) &&
+      text[s + 1] === last &&
+      text[e - 2] === '\\'
+    ) {
+      s += 2;
+      e -= 2;
+      quoted = true;
+      changed = true;
+      continue;
+    }
+    // Unpaired escaped quote opener in a broken fragment (`\"secret").
+    if (first === '\\' && isQuote(text[s + 1])) {
+      s += 2;
+      quoted = true;
+      changed = true;
+      continue;
+    }
     // Unpaired leading/trailing bracket or quote in broken JSON/YAML fragments.
     // Do not strip a trailing closer if its matching opener appears inside the token (e.g. `sshd[123]`).
     if (first === '(' || first === '[' || first === '{' || first === '<' || first === '"' || first === "'") {
@@ -698,6 +724,9 @@ function stripOuterWrapperDelimiters(
       last === "'"
     ) {
       e--;
+      // The closer was escaped (`…\"`): its backslash is quoting too, so the interval must
+      // not end with a dangling escape.
+      if (e > s && text[e - 1] === '\\') e--;
       changed = true;
       continue;
     }

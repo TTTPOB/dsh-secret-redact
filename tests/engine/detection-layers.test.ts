@@ -702,3 +702,37 @@ it('never rewrites attachment references inside structured results', () => {
   const elsewhere = redactor.redact(`token=${opaque}`, { sessionId: 'att-elsewhere' });
   assert.ok(!elsewhere.text.includes(opaque));
 });
+
+it('keeps a masked interval inside escaped quoting instead of swallowing the quotes', () => {
+  const vault = createMemoryVault();
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault });
+  const secret = randomBytes(12).toString('base64url');
+
+  // Shell/log text where the value sits inside \\"...\\": the escaping is syntax, not the value.
+  const shellEscaped = `Error: token=\\"${secret}\\"; retry`;
+  const shell = redactor.redact(shellEscaped, { sessionId: 'quote-shell' });
+  assert.ok(!shell.text.includes(secret), 'the value must be masked');
+  assert.equal(shell.hits.length, 1, 'exactly one interval');
+  assert.equal(shell.hits[0]!.start, shellEscaped.indexOf(secret), 'interval must start at the value');
+  assert.equal(shell.hits[0]!.end, shellEscaped.indexOf(secret) + secret.length, 'interval must end at the value');
+  assert.ok(shell.text.startsWith('Error: token=\\"['), 'the opening quote stays out of the interval');
+  assert.ok(shell.text.endsWith(']\\"; retry'), 'the closing quote and separator stay out of the interval');
+  assert.equal(redactor.restore(shell.text).value, shellEscaped, 'restore must be exact');
+
+  const bareEscaped = `say \\"${secret}\\" done`;
+  const bare = redactor.redact(bareEscaped, { sessionId: 'quote-bare' });
+  assert.equal(bare.hits.length, 1);
+  assert.equal(bare.hits[0]!.start, bareEscaped.indexOf(secret));
+  assert.equal(bare.hits[0]!.end, bareEscaped.indexOf(secret) + secret.length);
+  assert.ok(bare.text.startsWith('say \\"['), 'the opening quote stays out of the interval');
+  assert.ok(bare.text.endsWith(']\\" done'), 'no dangling escape is left inside the handle');
+  assert.equal(redactor.restore(bare.text).value, bareEscaped);
+
+  // An escape that belongs to the value stays inside the raw scalar; the closing quote does not.
+  const tailEscaped = `token=${secret}\\"abc\\"; echo`;
+  const tail = redactor.redact(tailEscaped, { sessionId: 'quote-tail' });
+  assert.ok(!tail.text.includes(secret));
+  assert.equal(tail.hits[0]!.start, tailEscaped.indexOf(secret));
+  assert.ok(tail.text.endsWith('\\"; echo'), 'the closing quote and separator stay out of the interval');
+  assert.equal(redactor.restore(tail.text).value, tailEscaped);
+});
