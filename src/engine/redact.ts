@@ -20,10 +20,14 @@ import {
   collectDigestContextSpans,
   collectPlaceholderSpans,
   collectSkipSpans,
+  collectStatisticalRunHits,
   evaluateStatisticalCandidate,
   getCl100kTokenCount,
   isCoveredByAnySpan,
+  isStructuralFragment,
+  matchesNotSecretShape,
   overlapsAnySpan,
+  splitStructuralRuns,
   scanParameterExpansions,
   scanUnstructuredCandidates,
   scanUrls,
@@ -478,12 +482,15 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     const emit = (h: InternalHit) => {
       if (isEligibleHit(h, handleSpans)) rawHits.push(h);
     };
-    const tryStatistical = (start: number, end: number) => {
+    // isFragment marks a span that was cut out of a longer candidate: it has not earned the
+    // rule-file identifier exemptions, which describe complete tokens.
+    const tryStatistical = (start: number, end: number, isFragment = false) => {
       const value = text.slice(start, end);
       const result = evaluateStatisticalCandidate(value, {
         isAssignmentRhs: true,
         statsOpts,
         notSecretFormats: compiledRules.notSecretFormats,
+        isFragment,
       });
       if (result) emit({ start, end, value, layer: 'statistical', ruleId: result.ruleId });
     };
@@ -509,11 +516,11 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
         let cursor = h.start;
         for (const expansion of expansions) {
           if (cursor >= expansion.end || h.end <= expansion.start) continue;
-          if (cursor < expansion.start) tryStatistical(cursor, expansion.start);
+          if (cursor < expansion.start) tryStatistical(cursor, expansion.start, true);
           cursor = expansion.end;
         }
         if (cursor !== h.start) {
-          if (cursor < h.end) tryStatistical(cursor, h.end);
+          if (cursor < h.end) tryStatistical(cursor, h.end, true);
           return;
         }
       }
@@ -757,6 +764,32 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
             leaf.offsetMap || leaf.unmappedSource
               ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
               : [];
+          // A leaf holding several source tokens (a regex literal, a code snippet) is scored
+          // per run between structural delimiters, never as one value.
+          if (!leaf.unmappedSource && isStructuralFragment(leaf.value)) {
+            const runs = splitStructuralRuns(leaf.value);
+            const wholeExempt = matchesNotSecretShape(leaf.value, compiledRules.notSecretFormats);
+            let cut = false;
+            for (const run of wholeExempt ? [] : runs) {
+              const start = leaf.offsetMap ? mapSubOffset(leaf, run.start) : leaf.start + run.start;
+              const end = leaf.offsetMap
+                ? mapSubOffset(leaf, run.end - 1) + 1
+                : leaf.start + run.end;
+              if (end <= start) continue;
+              cut = true;
+              const piece = text.slice(start, end);
+              const res = evaluateStatisticalCandidate(piece, {
+                isAssignmentRhs: false,
+                statsOpts,
+                notSecretFormats: compiledRules.notSecretFormats,
+                isFragment: runs.length > 1,
+              });
+              if (res) {
+                addHit({ start, end, value: piece, layer: 'statistical', ruleId: res.ruleId });
+              }
+            }
+            if (cut) continue;
+          }
           const statRes = evaluateStatisticalCandidate(leaf.value, {
             isAssignmentRhs: false,
             statsOpts,
@@ -977,18 +1010,13 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     }
 
     if (!overlapsAnySpan(0, str.length, skipSpans)) {
-      const statRes = evaluateStatisticalCandidate(str, {
-        isAssignmentRhs: false,
-        statsOpts,
-        notSecretFormats: compiledRules.notSecretFormats,
-      });
-      if (statRes) {
+      for (const sh of collectStatisticalRunHits(str, 0, str, compiledRules, statsOpts, false)) {
         addHit({
-          start: 0,
-          end: str.length,
-          value: str,
+          start: sh.start,
+          end: sh.end,
+          value: sh.value,
           layer: 'statistical',
-          ruleId: statRes.ruleId,
+          ruleId: sh.ruleId,
         });
       }
     }
@@ -1155,16 +1183,28 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     return tokens === 1 || lower.length / tokens >= 2.5;
   }
 
+  // Values learned in an earlier session are propagated only when the current detector
+  // would still flag them on their own: same length floor, same exemptions and negative
+  // evidence (DSH and provider identifiers, npm names, versioned names, paths, code
+  // identifiers, placeholders). Otherwise a value that was misjudged by an older build
+  // keeps spreading into every session forever. Statistical propagation also requires a
+  // single compact value: a stored slice that spans several source tokens (quotes,
+  // brackets, separators) is a fragment of text, not a credential.
   function isGlobalCandidate(value: string): boolean {
     const cached = globalConfidence.get(value);
     if (cached !== undefined) return cached;
+    // The statistical branch reuses the configured statistical options, so a value the current
+    // detector would not flag on its own is never propagated. The format branch keeps the
+    // historical short-value floor: a stored value that fully matches a credential format
+    // stays sensitive regardless of its length.
     const eligible = value.length >= MIN_GLOBAL_PROPAGATE_LEN && !isReservedPropagationValue(value) &&
       !isCommonWord(value) && (
-        evaluateStatisticalCandidate(value, {
-          isAssignmentRhs: false,
-          statsOpts: { ...statsOpts, minLength: MIN_GLOBAL_PROPAGATE_LEN },
-          notSecretFormats: compiledRules.notSecretFormats,
-        }) !== null ||
+        (!isStructuralFragment(value) &&
+          evaluateStatisticalCandidate(value, {
+            isAssignmentRhs: false,
+            statsOpts,
+            notSecretFormats: compiledRules.notSecretFormats,
+          }) !== null) ||
         scanFormatsWithScope(value, value.toLowerCase(), [])
           .some((h) => h.start === 0 && h.end === value.length)
       );
