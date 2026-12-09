@@ -822,3 +822,24 @@ it('projects decoded format hits and half-open escaped runs inside fragmented JS
   assert.equal(statRes.hits[0]!.end, statInput.lastIndexOf('"'));
   assert.equal(redactor.restore(statRes.text).value, statInput);
 });
+
+it('excludes an escape backslash before a closing quote from the trailing segment of a URL', () => {
+  const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+  const secret = randomBytes(12).toString('base64url');
+  const command = `bash -c "curl \\"https://example.com/${secret}\\""`;
+  const res = redactor.redact(command, { sessionId: 'url-escaped-quote' });
+
+  assert.equal(res.hits.length, 1);
+  assert.equal(res.hits[0]!.start, command.indexOf(secret));
+  assert.equal(res.hits[0]!.end, command.indexOf(secret) + secret.length);
+  assert.equal(command.slice(res.hits[0]!.start, res.hits[0]!.end), secret);
+  assert.ok(res.text.endsWith('\\""'));
+  assert.equal(redactor.restore(res.text).value, command);
+
+  const queryCommand = `bash -c "curl \\"https://example.com/item?token=${secret}\\""`;
+  const qRes = redactor.redact(queryCommand, { sessionId: 'url-escaped-quote-query' });
+  assert.equal(qRes.hits.length, 1);
+  assert.equal(queryCommand.slice(qRes.hits[0]!.start, qRes.hits[0]!.end), secret);
+  assert.ok(qRes.text.endsWith('\\""'));
+  assert.equal(redactor.restore(qRes.text).value, queryCommand);
+});

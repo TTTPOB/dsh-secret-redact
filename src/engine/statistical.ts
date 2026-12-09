@@ -541,6 +541,18 @@ function trimUrlTrailingPunct(text: string, start: number, end: number): number 
     const ch = text[e - 1];
     if (ch === '.' || ch === ',' || ch === ';' || ch === ':') {
       e--;
+    } else if (
+      ch === '\\' &&
+      e < text.length &&
+      (text[e] === '"' || text[e] === "'" || text[e] === '`')
+    ) {
+      let bs = 1;
+      while (e - 1 - bs >= start && text[e - 1 - bs] === '\\') bs++;
+      if (bs % 2 === 1) {
+        e--;
+      } else {
+        break;
+      }
     } else {
       break;
     }
