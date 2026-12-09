@@ -788,3 +788,37 @@ it('keeps a masked interval inside escaped quoting instead of swallowing the quo
   assert.ok(tail.text.endsWith('\\"; echo'), 'the closing quote and separator stay out of the interval');
   assert.equal(redactor.restore(tail.text).value, tailEscaped);
 });
+
+it('projects decoded format hits and half-open escaped runs inside fragmented JSON leaves', () => {
+  const rules = baseRules();
+  const suffix = randomBytes(6).toString('hex');
+  const escapedSecret = `\\u0066mt_${suffix}`;
+  const redactor = createRedactor({
+    rules,
+    formats: [{ id: 'test-escaped-fmt', pattern: 'fmt_[0-9a-f]{12}', source: 'test' }],
+    vault: createMemoryVault(),
+  });
+
+  for (const input of [
+    `{"msg":"\\"a\\"${escapedSecret}"}`,
+    `{"msg":"a: ${escapedSecret}"}`,
+  ]) {
+    const res = redactor.redact(input, { sessionId: 'escaped-fmt' });
+    assert.ok(!res.text.includes(suffix), `format secret must be masked in ${input}`);
+    assert.ok(!res.text.includes('u0066'), `escape prefix must not leak in ${input}`);
+    assert.ok(res.hits.some((h) => h.layer === 'format' && h.ruleId === 'format:test-escaped-fmt'));
+    assert.equal(redactor.restore(res.text).value, input);
+  }
+
+  // A statistical run ending in a multi-character escape (\u0041) must map half-open
+  // to the end of the escape sequence rather than truncating inside `\u0041`.
+  const body = 'xK9mP2qR7vL4wN8z';
+  const statInput = `{"val":"\\"a\\"${body}\\u0041"}`;
+  const statRes = redactor.redact(statInput, { sessionId: 'escaped-run-tail' });
+  assert.ok(!statRes.text.includes(body));
+  assert.ok(!statRes.text.includes('u0041'), 'trailing \\u0041 must be included in the masked interval');
+  assert.ok(statRes.text.endsWith(']"}'));
+  assert.equal(statRes.hits.length, 1);
+  assert.equal(statRes.hits[0]!.end, statInput.lastIndexOf('"'));
+  assert.equal(redactor.restore(statRes.text).value, statInput);
+});

@@ -760,101 +760,114 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
           continue;
         }
 
-        if (!overlapsAnySpan(leaf.start, leaf.end, skipSpans)) {
-          const fmtHits =
-            leaf.offsetMap || leaf.unmappedSource
-              ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
-              : [];
-          // A leaf holding several source tokens (a regex literal, a code snippet) is scored
-          // per run between structural delimiters, never as one value.
-          if (!leaf.unmappedSource && isStructuralFragment(leaf.value)) {
-            const runs = splitStructuralRuns(leaf.value);
-            const wholeExempt = matchesNotSecretShape(leaf.value, compiledRules.notSecretFormats);
-            let cut = false;
-            for (const run of wholeExempt ? [] : runs) {
-              const start = leaf.offsetMap ? mapSubOffset(leaf, run.start) : leaf.start + run.start;
-              const end = leaf.offsetMap
-                ? mapSubOffset(leaf, run.end - 1) + 1
-                : leaf.start + run.end;
-              if (end <= start) continue;
-              cut = true;
-              const piece = text.slice(start, end);
-              const res = evaluateStatisticalCandidate(piece, {
+        const fmtHits =
+          leaf.offsetMap || leaf.unmappedSource
+            ? scanFormatRules(leaf.value, leaf.value.toLowerCase(), compiledFormats, [])
+            : [];
+        const canStat = !overlapsAnySpan(leaf.start, leaf.end, skipSpans);
+
+        if (leaf.unmappedSource) {
+          const statRes = canStat
+            ? evaluateStatisticalCandidate(leaf.value, {
                 isAssignmentRhs: false,
                 statsOpts,
                 notSecretFormats: compiledRules.notSecretFormats,
-                isFragment: runs.length > 1,
-              });
-              if (res) {
-                addHit({ start, end, value: piece, layer: 'statistical', ruleId: res.ruleId });
-              }
-            }
-            if (cut) continue;
+              })
+            : null;
+          const subHits: InternalHit[] = [
+            ...(statRes
+              ? [
+                  {
+                    start: 0,
+                    end: leaf.value.length,
+                    value: leaf.value,
+                    layer: 'statistical' as DetectionLayer,
+                    ruleId: statRes.ruleId,
+                  },
+                ]
+              : []),
+            ...fmtHits.map((fh) => ({
+              start: fh.start,
+              end: fh.end,
+              value: fh.value,
+              layer: 'format' as DetectionLayer,
+              ruleId: fh.ruleId,
+            })),
+          ].filter((sh) => isEligibleHit(sh, []));
+
+          if (subHits.length > 0) {
+            const best = pickHighestPriorityHit(subHits);
+            addHit({
+              start: leaf.start,
+              end: leaf.end,
+              value: rawLeafText,
+              propagateValues: subHits.map((sh) => sh.value),
+              layer: best.layer,
+              ruleId: best.ruleId,
+            });
           }
-          const statRes = evaluateStatisticalCandidate(leaf.value, {
-            isAssignmentRhs: false,
-            statsOpts,
-            notSecretFormats: compiledRules.notSecretFormats,
-          });
-
-          if (leaf.unmappedSource) {
-            const subHits: InternalHit[] = [
-              ...(statRes
-                ? [
-                    {
-                      start: 0,
-                      end: leaf.value.length,
-                      value: leaf.value,
-                      layer: 'statistical' as DetectionLayer,
-                      ruleId: statRes.ruleId,
-                    },
-                  ]
-                : []),
-              ...fmtHits.map((fh) => ({
-                start: fh.start,
-                end: fh.end,
-                value: fh.value,
-                layer: 'format' as DetectionLayer,
-                ruleId: fh.ruleId,
-              })),
-            ].filter((sh) => isEligibleHit(sh, []));
-
-            if (subHits.length > 0) {
-              const best = pickHighestPriorityHit(subHits);
+        } else {
+          // Always project decoded format hits independently, then combine with statistical hits.
+          for (const fh of fmtHits) {
+            const ms = mapSubOffset(leaf, fh.start);
+            const me = mapSubOffset(leaf, fh.end);
+            if (me > ms) {
+              const rawSlice = text.slice(ms, me);
               addHit({
-                start: leaf.start,
-                end: leaf.end,
-                value: rawLeafText,
-                propagateValues: subHits.map((sh) => sh.value),
-                layer: best.layer,
-                ruleId: best.ruleId,
+                start: ms,
+                end: me,
+                value: rawSlice,
+                propagateValues: rawSlice !== fh.value ? [fh.value] : undefined,
+                layer: 'format',
+                ruleId: fh.ruleId,
               });
             }
-          } else {
-            if (statRes) {
-              addHit({
-                start: leaf.start,
-                end: leaf.end,
-                value: rawLeafText,
-                propagateValues: rawLeafText !== leaf.value ? [leaf.value] : undefined,
-                layer: 'statistical',
-                ruleId: statRes.ruleId,
-              });
-            } else {
-              for (const fh of fmtHits) {
-                const ms = mapSubOffset(leaf, fh.start);
-                const me = mapSubOffset(leaf, fh.end);
-                if (me > ms) {
-                  const rawSlice = text.slice(ms, me);
+          }
+
+          if (canStat) {
+            // A leaf holding several source tokens (a regex literal, a code snippet) is scored
+            // per decoded run between structural delimiters, mapping half-open bounds back.
+            if (isStructuralFragment(leaf.value)) {
+              const runs = splitStructuralRuns(leaf.value);
+              const wholeExempt = matchesNotSecretShape(leaf.value, compiledRules.notSecretFormats);
+              for (const run of wholeExempt ? [] : runs) {
+                const start = mapSubOffset(leaf, run.start);
+                const end = mapSubOffset(leaf, run.end);
+                if (end <= start) continue;
+                const decodedRun = leaf.value.slice(run.start, run.end);
+                const res = evaluateStatisticalCandidate(decodedRun, {
+                  isAssignmentRhs: false,
+                  statsOpts,
+                  notSecretFormats: compiledRules.notSecretFormats,
+                  isFragment: runs.length > 1,
+                });
+                if (res) {
+                  const rawSlice = text.slice(start, end);
                   addHit({
-                    start: ms,
-                    end: me,
+                    start,
+                    end,
                     value: rawSlice,
-                    propagateValues: rawSlice !== fh.value ? [fh.value] : undefined,
-                    layer: 'format',
-                    ruleId: fh.ruleId,
+                    propagateValues: rawSlice !== decodedRun ? [decodedRun] : undefined,
+                    layer: 'statistical',
+                    ruleId: res.ruleId,
                   });
                 }
+              }
+            } else {
+              const statRes = evaluateStatisticalCandidate(leaf.value, {
+                isAssignmentRhs: false,
+                statsOpts,
+                notSecretFormats: compiledRules.notSecretFormats,
+              });
+              if (statRes) {
+                addHit({
+                  start: leaf.start,
+                  end: leaf.end,
+                  value: rawLeafText,
+                  propagateValues: rawLeafText !== leaf.value ? [leaf.value] : undefined,
+                  layer: 'statistical',
+                  ruleId: statRes.ruleId,
+                });
               }
             }
           }
