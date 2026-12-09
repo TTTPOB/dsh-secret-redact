@@ -20,7 +20,9 @@ function countHandles(text: string): Map<string, number> {
 }
 
 const SHELL_UNSAFE_REASON =
-  'Cannot restore credential handle into bash command: the original value contains shell-special characters. Pass it via an environment variable or ask the user instead.';
+  'Cannot restore credential handle into bash command: the original value contains characters that bash '
+  + 'would interpret (quoting, parameter expansion, globbing, or command separators). Pass it with an '
+  + 'environment variable or ask the user instead.';
 
 export type RestorePreparation =
   | { kind: 'passthrough' }

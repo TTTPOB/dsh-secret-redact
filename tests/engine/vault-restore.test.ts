@@ -154,6 +154,32 @@ describe('Vault & Restore', () => {
     assert.match(hSafe, new RegExp(`^${HANDLE_PATTERN.source}$`));
   });
 
+  it('restores host-shaped values into a bash word and still refuses values carrying shell syntax', () => {
+    const vault = createMemoryVault(Buffer.alloc(32, 6));
+    const redactor = createRedactor({ rules: EMPTY_RULES, formats: [], vault });
+
+    // Ordinary unquoted bash words: these expand to nothing and must stay usable.
+    const usable = [
+      `svc-${randomBytes(4).toString('hex')}@build01.local`,
+      'https://ci.internal.example.com:8443/jobs,artifacts%2Fpath',
+      'deploy/key.pem~v2=stage,canary',
+    ];
+    // Quoting, expansion, separators and globbing are interpreted by bash.
+    const refused = [
+      'pass;echo pwned',
+      'pass\"quoted\"',
+      'pass$(id)',
+      'pass|tee',
+    ];
+
+    const values = [...usable, ...refused];
+    const handles = values.map(value => `[::redaction__${vault.put(value)}]`);
+    const res = redactor.restore(handles.join(' '));
+    assert.equal(res.value, values.join(' '));
+    assert.deepEqual(res.unresolved, []);
+    assert.deepEqual(res.shellUnsafe, refused);
+  });
+
   it('stores exact raw source text in vault so restore(redact(t)) === t for JSON escapes and nested JSON', () => {
     const vault = createMemoryVault(Buffer.alloc(32, 31));
     const redactor = createRedactor({ rules: EMPTY_RULES, formats: [], vault });
