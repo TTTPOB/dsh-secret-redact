@@ -39,6 +39,22 @@ function baseRules(): RuleFile {
   };
 }
 
+it('masks password fields in YAML and JSON fragments with line or host prefixes', () => {
+  const value = 'hunter2';
+  const inputs = [
+    ['rg YAML', `config/app.yaml:12:  password: ${value}\nconfig/app.yaml:13:  user: app\n`],
+    ['rg JSON', `conf.json:4:    "password": "${value}",\n`],
+    ['host and port', `db.internal:5432:\n  user: app\n  password: ${value}\n`],
+    ['grep -n', `app.yaml:7:  password: ${value}\n`],
+  ] as const;
+  for (const [label, text] of inputs) {
+    const redactor = createRedactor({ rules: baseRules(), formats: [], vault: createMemoryVault() });
+    const result = redactor.redact(text);
+    assert.ok(!result.text.includes(value), label);
+    assert.deepEqual(result.hits.map((hit) => hit.layer), ['field'], label);
+  }
+});
+
 describe('Candidate Splitting, Format Validation, Interval Merge & Propagation', () => {
   it('preserves trailing and middle = on assignments and Base64 while keeping field names intact', () => {
     const vault = createMemoryVault(Buffer.alloc(32, 8));

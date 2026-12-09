@@ -503,28 +503,6 @@ function isPlausibleYamlKey(rawKey: string): boolean {
 }
 
 const YAML_DOC_OR_FENCE_RE = /(?:^|\r?\n)(?:---(?:[ \t\r\n]|$)|```ya?ml\b)/i;
-const YAML_LINE_START_RE = /^(?:[-?](?:[ \t\r]|$)|[!&]\S)/;
-const YAML_KEY_RE = /^(?:(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:|[^:\r\n]+:(?:[ \t\r]|$))/;
-
-// Cheap pre-filter so non-YAML code, logs, and prose skip the YAML parser.
-function looksLikeYaml(text: string): boolean {
-  if (YAML_DOC_OR_FENCE_RE.test(text)) return true;
-  let pos = 0;
-  const len = text.length;
-  while (pos < len) {
-    let nl = text.indexOf('\n', pos);
-    if (nl === -1) nl = len;
-    const t = text.slice(pos, nl).trim();
-    pos = nl + 1;
-    if (!t || t.startsWith('#') || t.startsWith('%')) continue;
-    const first = t[0];
-    if (first === '{' || first === '[') return true;
-    if (YAML_LINE_START_RE.test(t) || YAML_KEY_RE.test(t)) return true;
-    return false;
-  }
-  return false;
-}
-
 function isJsonStreamPrefix(text: string, jsonDoc: ParsedDocument): boolean {
   if (jsonDoc.coveredRanges.length === 0 || YAML_DOC_OR_FENCE_RE.test(text)) return false;
   const [firstStart, firstEnd] = jsonDoc.coveredRanges[0]!;
@@ -537,7 +515,7 @@ function isJsonStreamPrefix(text: string, jsonDoc: ParsedDocument): boolean {
 }
 
 export function parseYamlDocuments(text: string): ParsedDocument | null {
-  if (looksLikeIniOrToml(text) || !looksLikeYaml(text)) return null;
+  if (looksLikeIniOrToml(text)) return null;
 
   const prevStackTraceLimit = Error.stackTraceLimit;
   Error.stackTraceLimit = 0;
