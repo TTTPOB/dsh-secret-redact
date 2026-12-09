@@ -989,8 +989,6 @@ export function splitStructuralRuns(token: string): Span[] {
  * Extract candidates from unstructured text (logs, broken JSON/YAML fragments, CLI snippets).
  * Handles quotes, first-`=` assignments, whitespace, and outer wrappers.
  */
-const MAX_QUOTE_SCAN_DEPTH = 8;
-
 export function scanUnstructuredCandidates(
   text: string,
   compiledRules: CompiledRules,
@@ -999,7 +997,7 @@ export function scanUnstructuredCandidates(
 ): StatHit[] {
   const hits: StatHit[] = [];
   const mergedSkipSpans = mergeSortedSpans(skipSpans);
-  scanUnstructuredRange(text, 0, text.length, compiledRules, statsOpts, mergedSkipSpans, hits, 0);
+  scanUnstructuredRange(text, 0, text.length, compiledRules, statsOpts, mergedSkipSpans, hits);
   return hits;
 }
 
@@ -1011,7 +1009,6 @@ function scanUnstructuredRange(
   statsOpts: StatisticalOptions,
   skipSpans: Span[],
   hits: StatHit[],
-  depth: number,
 ): void {
   let i = start;
 
@@ -1063,7 +1060,7 @@ function scanUnstructuredRange(
                 );
               }
             }
-          } else if (depth < MAX_QUOTE_SCAN_DEPTH && !isCoveredByAnySpan(qStart, qEnd, skipSpans)) {
+          } else if (!isCoveredByAnySpan(qStart, qEnd, skipSpans)) {
             scanUnstructuredRange(
               text,
               qStart,
@@ -1072,7 +1069,6 @@ function scanUnstructuredRange(
               statsOpts,
               skipSpans,
               hits,
-              depth + 1,
             );
           }
         }
