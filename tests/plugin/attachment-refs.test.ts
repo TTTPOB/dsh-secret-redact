@@ -83,7 +83,7 @@ test('native tool output keeps an attachment reference and its object path verba
 test('PTC inner attachment reference reaches the program unmodified', async (t) => {
   const { digest, attachmentId, objectPath, redactor, register } = attachmentFixture();
   const code = `const r = await tools.read_probe_image({ file_path: ${JSON.stringify(objectPath)} });
-return { refKept: r.image.attachmentId === ${JSON.stringify(attachmentId)}, pathKept: r.path === ${JSON.stringify(objectPath)} };`;
+inspect({ refKept: r.image.attachmentId === ${JSON.stringify(attachmentId)}, pathKept: r.path === ${JSON.stringify(objectPath)} });`;
   const rig = await createDshTestRig({ executor: 'ptc', script: [
     toolCallResponse('att-ptc', 'run_code', { description: 'Read a probe image', code }),
     textResponse('done'),

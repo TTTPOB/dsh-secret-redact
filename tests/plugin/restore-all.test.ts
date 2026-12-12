@@ -91,7 +91,7 @@ test('PTC nested credentials restore inside the called tool', async (t) => {
     toolCallResponse('ptc-nested', 'run_code', {
       description: 'Inspect the payload',
       code: `const output = await tools.inspect_payload(${JSON.stringify(args)});
-return { output, masked: output.includes(${JSON.stringify(handle)}) };`,
+inspect({ output, masked: output.includes(${JSON.stringify(handle)}) });`,
     }),
     textResponse('done'),
   ] });
@@ -113,6 +113,52 @@ return { output, masked: output.includes(${JSON.stringify(handle)}) };`,
   const toolMessages = rig.adapter.requests[1]!.messages.filter(message => message.role === 'tool');
   assert.match(JSON.stringify(toolMessages), /masked.*true/);
   assertMasked(toolMessages, handle, original);
+});
+
+test('host-projected program entries keep both known and unknown handles in source', async (t) => {
+  const { handle, redactor } = makeCredential();
+  const unknown = '[::redaction__' + randomBytes(16).toString('hex') + ']';
+  const code = 'inspect(' + JSON.stringify(handle) + '); // ' + unknown;
+  const rig = await createDshTestRig({ script: [
+    toolCallResponse('program', 'host_program', { code }), textResponse('done'),
+  ] });
+  t.after(() => rig.dispose());
+  let source: string | undefined;
+  const program = defineTool({
+    name: 'run_code', description: 'Inspect source', parameters: { code: { type: 'string', required: true } },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute(args) { source = args.code; return 'done'; },
+  });
+  rig.ctx.tools.register({ ...program, name: 'host_program', origin: program });
+  wireSecretRedactor(rig.ctx, redactor);
+  const agent = await rig.createAgent();
+  agent.followup(startInput('Run the program.'));
+  await waitForIdle(rig.ctx, agent);
+  assert.ok(source === code, 'the projected program must receive unchanged source');
+});
+
+test('withdrawal during policy cannot run the captured tool with a restored credential', async (t) => {
+  const { original, handle, redactor } = makeCredential();
+  const rig = await createDshTestRig({ script: [
+    toolCallResponse('withdrawn', 'inspect_payload', { entries: [{ credential: handle }] }),
+    textResponse('done'),
+  ] });
+  t.after(() => rig.dispose());
+  const calls: string[] = [];
+  const remove = rig.ctx.tools.register(probe(value => calls.push(value)));
+  wireSecretRedactor(rig.ctx, redactor);
+  rig.ctx.on('tools/pre-execute', async (_exec, next) => {
+    const decision = await next();
+    remove();
+    return decision;
+  });
+  const agent = await rig.createAgent();
+  agent.followup(startInput('Inspect a withdrawn payload.'));
+  await waitForIdle(rig.ctx, agent);
+  assert.equal(calls.length, 0);
+  const results = rig.adapter.requests[1]!.messages.filter(m => m.role === 'tool');
+  assert.match(JSON.stringify(results), /unknown tool/);
+  assert.ok(!JSON.stringify(results).includes(original));
 });
 
 test('unknown nested handles are refused before approval', async (t) => {
@@ -163,7 +209,7 @@ for (const [toolName, preservesHandle] of [['start_probe_child', false], ['subag
       name: 'probe-spawn',
       capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
       inheritsParentContext: false,
-      async prepareContinuable() { return {}; },
+      continuable: true,
     });
     wireSecretRedactor(rig.ctx, redactor);
     let delegatedPrompt: string | undefined;
@@ -198,7 +244,7 @@ for (const [toolName, preservesHandle] of [['start_probe_child', false], ['subag
     const childRequest = rig.adapter.requests.find(request => request.sessionId !== parent.id);
     assert.ok(childRequest, 'the real child must reach the model');
     const initialPrompt = childRequest.messages.find((message): message is UserMessage =>
-      message.role === 'user' && message.source.kind === 'user');
+      message.role === 'user' && message.source.kind === 'agent-message');
     assert.ok(initialPrompt, 'the subagent manager must deliver the initial prompt');
     assertMasked([initialPrompt], handle, original);
   });
@@ -280,9 +326,9 @@ test('PTC send_message preserves known handles and rejects unknown handles at ac
 const delivered = await tools.send_message({ message: ${JSON.stringify(expected)} });
 try {
   await tools.send_message({ message: ${JSON.stringify(unknownHandle)} });
-  return { delivered, blocked: false };
+  inspect({ delivered, blocked: false });
 } catch (error) {
-  return { delivered, blocked: error.message.includes('unknown redaction handle') };
+  inspect({ delivered, blocked: error.message.includes('unknown redaction handle') });
 }`,
     }),
     textResponse('done'),
@@ -338,7 +384,7 @@ test('PTC receives masked failure text from a restored short credential', async 
       code: `try {
   await tools.inspect_payload({ entries: [{ credential: ${JSON.stringify(handle)} }] });
 } catch (error) {
-  return { masked: error.message.includes(${JSON.stringify(handle)}), error: error.message };
+  inspect({ masked: error.message.includes(${JSON.stringify(handle)}), error: error.message });
 }`,
     }),
     textResponse('done'),
@@ -412,7 +458,7 @@ test('a child session restores a host credential into bash and masks the echo ag
     name: 'probe-spawn',
     capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: false },
     inheritsParentContext: false,
-    async prepareContinuable() { return {}; },
+    continuable: true,
   });
   wireSecretRedactor(rig.ctx, redactor);
   rig.ctx.tools.register(defineTool({
@@ -444,7 +490,7 @@ test('a child session restores a host credential into bash and masks the echo ag
   const childRequest = rig.adapter.requests.find(request => request.sessionId !== parent.id);
   assert.ok(childRequest, 'the real child must reach the model');
   const initialPrompt = childRequest.messages.find((message): message is UserMessage =>
-    message.role === 'user' && message.source.kind === 'user');
+    message.role === 'user' && message.source.kind === 'agent-message');
   assert.ok(initialPrompt, 'the subagent manager must deliver the initial prompt');
   assertMasked([initialPrompt], handle, original);
 

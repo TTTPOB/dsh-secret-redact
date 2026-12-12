@@ -19,7 +19,9 @@ import LlmRuntime, {
 import NodePtcRuntime from '@deepseek-ai/dsh-ptc-runtime-node';
 import SandboxLocal from '@deepseek-ai/dsh-sandbox-local';
 import SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy';
-import SessionStore, { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { MemorySessionDataService as SessionData } from '@deepseek-ai/dsh-agent-loop-testkit';
+import { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import * as ShellEnv from '@deepseek-ai/dsh-shell-env';
 import SpillLocal from '@deepseek-ai/dsh-spill-local';
@@ -27,8 +29,8 @@ import * as SpillPolicy from '@deepseek-ai/dsh-spill-policy';
 import SubprocessLocal from '@deepseek-ai/dsh-subprocess-local';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
-import * as PtcToolExecutor from '@deepseek-ai/dsh-tool-executor-ptc';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc';
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs';
 import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
@@ -154,6 +156,7 @@ export async function createDshTestRig(options: DshTestRigOptions = {}): Promise
 
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionData);
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(SystemPrompt, { personaPrefix: '', includeHarnessIdentity: false });
   await ctx.plugin(ToolRuntime);
@@ -178,10 +181,10 @@ export async function createDshTestRig(options: DshTestRigOptions = {}): Promise
   });
 
   if (options.executor === 'ptc') {
-    await ctx.plugin(NodePtcRuntime, {});
-    await ctx.plugin(PtcToolExecutor, {});
+    await ctx.plugin(NodePtcRuntime, { executionMode: 'per-call' });
+    await ctx.plugin(PtcToolRegistry, {});
   } else {
-    await ctx.plugin(NativeToolExecutor);
+    await ctx.plugin(NativeToolRegistry);
   }
 
   await ctx.plugin(ToolBash, {
@@ -194,7 +197,7 @@ export async function createDshTestRig(options: DshTestRigOptions = {}): Promise
   }
 
   await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, { agents: [] });
+  await ctx.plugin(AgentLoop, {});
   ctx.llm.registerAdapter(['mock'], adapter);
 
   return {

@@ -84,7 +84,7 @@ vault 中保存的是被替换的**原始源文本**（包含输出里的转义�
 
 ## 还原
 
-- 原生与 PTC 内层都检查已注册工具的字符串参数，递归进入对象和数组，不改键名。未知的完整 handle 在审批和 guard 前拒绝；不猜测不完整的 handle。执行器的传输入口 `run_code` 不改源码，也不因脚本里的陌生 handle 拒绝整个程序；实际发出的内层工具调用仍需校验。
+- 原生与 PTC 内层都检查已注册工具的字符串参数，递归进入对象和数组，不改键名。未知的完整 handle 在审批和 guard 前拒绝；不猜测不完整的 handle。注册表的程序入口 `run_code` 不改源码，也不因脚本里的陌生 handle 拒绝整个程序；实际发出的内层工具调用仍需校验。
 - `preserveHandleTools` 配置项列出要保持 handle 原样的工具。默认覆盖压缩 `context_compress`（包括查找边界用的 `range.text` 和替换 `summary`）、委派与转发 `subagent`、`subagent_fork`、`send_message`、`workflow`、`ralph`，以及 `team_task_create`、`team_task_update`、`todo_write`、`create_goal`、`update_goal`、`schedule_create`、`schedule_edit`、`exit_plan_mode`、`ask_user_question`。这些工具会把用户或模型可见文本交给现有或将来的会话；不用依赖接收方再次检测。
 - 其余工具在执行体中用还原副本；审批、guard、执行上下文和调用日志仍保留 handle。`bash.command` 要求每个还原值只包含 `A–Z a–z 0–9 . _ ~ + / = - @ : , %`（在普通未加引号的 bash 单词内不触发展开或语法；`@` 只在 `$@`、`${@}` 里有意义，`:`、`,`、`%` 只在扩展语法内部才有意义），这样 `user@host`、带端口的 URL 可以直接进命令；引号、`$`、`` ` ``、`;`、`|`、`&`、glob、空白等仍拒绝；`edit.new_string` 只能使用 `edit.old_string` 中已有的 handle，次数不能增加。拒绝原因不含原值。
 - `tools/post-execute` 把此次实际传给工具执行体的原值作为精确回显证据，覆盖原生及 PTC 内层的成功、失败结果。即使进程刚重启、会话层为空，也能根据本次还原值遮蔽回显。`session/disposed` 清理本会话的内存传播状态，不删除持久 vault。
@@ -109,8 +109,8 @@ Tool output and agent messages pass through a credential redactor before you see
 
 - 普通工具：`tools/post-execute` 返回 `accept.content` 替换展示内容。插件普通注册，不加 `prepend`，让 spill-policy（`prepend`、先 `await next()`）留在外层，它保存的就是脱敏后的文本。参考 `@deepseek-ai/dsh-spill-policy` 的 `src/index.ts`、`@deepseek-ai/dsh-tools` 的 `src/pipeline.ts`（`postExecute`）。
 - post-execute 不能同时替换 value 和 content，也改不了 `error.message`。失败结果命中时用 `block` 返回已脱敏的反馈，同时替换 message。
-- PTC：内层程序读 `value`；外层 run_code 的返回值、打印输出、catch 后打印的 `error.message` 都要脱敏。`tools/ptc-dispatch-log` 只影响本地留存副本，不进模型，可以不挂。参考 `@deepseek-ai/dsh-tool-executor-ptc` 的 `src/ptc.ts`。
-- 每步 `agent/pre-step` 在下游钩子返回 `enter` 后，只扫描此次待写入的新输入，包括消息文本和通知的 `source.summary`。默认扫描所有来源（包括新加入的来源）；根会话中的 `user` 消息原样保留，除非它的 ID 来自工具的 `additionalContexts`。子会话通过 `session.header.parentSession` 识别，也扫描 `user` 消息：DSH 在 `@deepseek-ai/dsh-subagent/src/manager.ts` 第 406–412 行把本地委派的初始 prompt 标成了 `user`，普通子代理、团队成员委派、workflow 子调用和 Ralph worker 共用这条路径。代理续发消息用 `agent-message`，旧 `team-message` 仍可解码。子会话中直接输入的人类消息也会被扫描。
+- PTC：内层程序读脱敏后的 `value`；外层 `run_code` 显式输出和失败文本也要脱敏。RC1 只把 `inspect(...)` 等显式输出送入模型，程序返回值不作为模型结果。
+- 每步 `agent/pre-step` 在下游钩子返回 `enter` 后，只扫描此次待写入的新输入，包括消息文本和通知的 `source.summary`。默认扫描所有来源（包括新加入的来源）；根会话中的 `user` 消息原样保留，除非它的 ID 来自工具的 `additionalContexts`。委派的初始消息和后续通信都按 `agent-message` 扫描；通过 `session.header.parentSession` 识别的子会话还扫描 `user` 消息。
 - `agent-instructions`（指令文件）和 `skill-catalog`（技能清单）按配置输入处理，不扫描，以保留原样。`runtime-context` 也不扫描：AgentLoop 在 `pre-step` 后重新渲染它，该钩子里的修改不会成为最终文本。运行时上下文可以包含当前工作目录等动态信息；不要把凭据放进这些配置或上下文字段。
 - `@deepseek-ai/dsh-agent-loop/src/agent.ts` 先把 `enter.messages` 写入日志，再以 `session.deriveMessages()` 构造冻结的模型请求。历史消息不再走 `pre-step`；`deriveMessages()` 在普通追加时只投影新增节点，重复请求复用已入库的脱敏消息。
 

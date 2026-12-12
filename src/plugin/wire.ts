@@ -9,6 +9,7 @@ import type {
   ToolExecutionSuccess,
   ToolRunContext,
 } from '@deepseek-ai/dsh-tools';
+import { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools';
 import type { Redactor } from '../contracts.ts';
 import { CREDENTIAL_REDACTION_PROMPT_SECTION, DEFAULT_PRESERVE_HANDLE_TOOLS } from './config.ts';
 import { redactPostExecute, redactPreStepMessages } from './redact-helpers.ts';
@@ -17,6 +18,14 @@ import {
   normalizeToolError,
   prepareRestoredExecution,
 } from './restore-helpers.ts';
+
+/** A host may rename the program entry while retaining its original definition. */
+function restorableDefinition(exec: ToolExecution) {
+  for (let entry = exec.definition; entry; entry = entry.origin) {
+    if (entry.name === RUN_CODE_NAME) return undefined;
+  }
+  return exec.definition;
+}
 
 export interface WireOptions {
   /** Register the credential redaction system prompt section when `systemPrompt` is available (default true). */
@@ -52,8 +61,8 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
     if (decision.kind === 'deny' || decision.kind === 'cancel') {
       return decision;
     }
-    // run_code is an executor transport, not a registered tool. Validate only its actual dispatches.
-    if (ctx.tools.executable(exec.name, exec.agent, exec.toolSet) === undefined) return decision;
+    // Only the nested calls may restore handles, never the program source.
+    if (!restorableDefinition(exec)) return decision;
     const prep = prepareRestoredExecution(redactor, exec, preserveHandleTools.has(exec.name));
     if (prep.kind === 'invalid') {
       return { kind: 'deny', reason: prep.reason };
@@ -63,9 +72,8 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
 
   // Only the registered tool body sees restored values, not the frozen execution context.
   ctx.on('tools/execute', async (exec, next): Promise<ToolExecutionResult> => {
-    // Executor-owned transports such as run_code are not registry tool bodies.
-    const tool = ctx.tools.executable(exec.name, exec.agent, exec.toolSet);
-    if (tool === undefined) return next();
+    const tool = restorableDefinition(exec);
+    if (!tool) return next();
     const prep = prepareRestoredExecution(redactor, exec, preserveHandleTools.has(exec.name));
     if (prep.kind === 'passthrough') return next();
     if (prep.kind === 'invalid') {
@@ -80,9 +88,13 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
       return abortedResult(true);
     }
 
+    // A root entry withdrawn during approval must fail through the normal dispatcher.
+    // Program bindings are private to the parent registry, not root entries.
+    if (!exec.parent && ctx.tools.get(exec.name, exec.agent) !== tool) return next();
+
     // exec arriving at tools/execute is the pipeline's ToolRunContext instance;
     // pass it directly so pipeline WeakMaps and outer wrappers stay intact.
-    const runExec = exec as unknown as ToolRunContext;
+    const runExec = exec as ToolRunContext;
     restoredByExecution.set(exec, prep.restoredValues);
 
     try {

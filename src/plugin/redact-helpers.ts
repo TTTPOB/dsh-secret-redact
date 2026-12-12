@@ -305,7 +305,7 @@ export function redactPreStepMessages(
     const { source } = msg;
     const deferred = deferredMessageIds.delete(msg.id);
     if (HARNESS_CONTEXT_SOURCE_KINDS.has(source.kind)) return msg;
-    // The Harness marks local subagents' delegated initial prompts as user input.
+    // Root user input remains verbatim; delegated and deferred messages are scanned.
     if (source.kind === 'user' && !isChildSession && !deferred) return msg;
 
     const contentTexts = extractTextBlocks(msg.content);

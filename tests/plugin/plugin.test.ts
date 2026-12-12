@@ -356,14 +356,14 @@ test('PTC redacts inner value, caught ToolCallError, and outer run_code output w
           command: 'printf "%s" "' + parsed.accessToken + '" > ' + ${JSON.stringify(bashOutPath)},
         });
         console.log('LOGGED:', parsed.accessToken, probed.apiKey, shortHit.apiKey, caughtMsg);
-        return {
+        inspect({
           readToken: parsed.accessToken,
           probedKey: probed.apiKey,
           shortMasked: shortHit.apiKey,
           cleanKey: clean.apiKey,
           cleanCount: clean.count,
           caughtMsg,
-        };
+        });
       `,
     },
     agent,
@@ -909,7 +909,7 @@ test('MockAdapter regression: PTC extracted short password field never reaches m
     script: [
       () => toolCallResponse('ptc-pw-1', 'run_code', {
         description: 'Extract password field from probe',
-        code: 'return (await tools.probe({})).password;',
+        code: 'inspect((await tools.probe({})).password);',
       }),
       () => textResponse('done'),
     ],
@@ -1061,8 +1061,8 @@ for (const variant of ['native replacement', 'PTC render evidence', 'PTC numeric
           : toolCallResponse('probe-call', 'run_code', {
             description: 'Check structured tool response',
             code: isScalar
-              ? 'try { const v = await tools.redaction_probe({}); return "raw-probe:" + v.password + ":" + v.secret_key; } catch (e) { return e.message; }'
-              : 'return (await tools.redaction_probe({})).label;',
+              ? 'try { const v = await tools.redaction_probe({}); inspect("raw-probe:" + v.password + ":" + v.secret_key); } catch (e) { inspect(e.message); }'
+              : 'inspect((await tools.redaction_probe({})).label);',
           }),
         textResponse('done'),
       ],
@@ -1117,7 +1117,7 @@ for (const executor of ['native', 'ptc'] as const) {
         executor === 'native' ? toolCallResponse('read-call', 'read', { file_path: 'probe.json' })
           : toolCallResponse('read-call', 'run_code', {
             description: 'Read probe outcome',
-            code: 'const {path} = await tools.read({file_path: "probe.json"}); return path.includes("[::redaction__") ? "masked-path" : "unmasked-path";',
+            code: 'const {path} = await tools.read({file_path: "probe.json"}); inspect(path.includes("[::redaction__") ? "masked-path" : "unmasked-path");',
           }),
         textResponse('done'),
       ],
@@ -1146,7 +1146,11 @@ for (const executor of ['native', 'ptc'] as const) {
     const second = JSON.stringify(rig.adapter.requests[1]);
     assert.ok(!second.includes(secret));
     if (executor === 'native') assert.match(second, /<path>[^<]*\[::redaction__/);
-    else assert.match(second, /"masked-path"/);
+    else {
+      const output = rig.adapter.requests[1]!.messages.filter(message => message.role === 'tool')
+        .flatMap(message => message.content).filter(block => block.type === 'text').map(block => block.text.trim());
+      assert.deepEqual(output, ['masked-path']);
+    }
   });
 }
 

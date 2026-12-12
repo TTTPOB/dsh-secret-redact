@@ -14,7 +14,9 @@ import * as FileSystem from '@deepseek-ai/dsh-fs-local';
 import * as LlmRuntime from '@deepseek-ai/dsh-llm';
 import * as SandboxLocal from '@deepseek-ai/dsh-sandbox-local';
 import * as SandboxPolicy from '@deepseek-ai/dsh-sandbox-policy';
-import * as SessionStore from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import * as SessionStore from '@deepseek-ai/dsh-session-store';
+import * as SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import * as SessionCheckpointPolicy from '@deepseek-ai/dsh-session-checkpoint-policy';
 import * as SessionPersistenceJsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import * as SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
@@ -23,7 +25,7 @@ import * as SubprocessLocal from '@deepseek-ai/dsh-subprocess-local';
 import * as SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as ToolBash from '@deepseek-ai/dsh-tool-bash';
 import * as TimeoutPolicy from '@deepseek-ai/dsh-tool-call-timeout-policy';
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import * as ToolFs from '@deepseek-ai/dsh-tool-fs';
 import * as ToolRuntime from '@deepseek-ai/dsh-tools';
 import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
@@ -47,6 +49,7 @@ test('Cordis Loader loads built plugin from cordis.yml, initializes 0600 vault, 
 
   const modules = new Map<string, unknown>([
     ['session', SessionStore],
+    ['session-data', SessionData],
     ['session-projection', SessionProjectionRegistry],
     ['system-prompt', SystemPrompt],
     ['tools', ToolRuntime],
@@ -57,7 +60,7 @@ test('Cordis Loader loads built plugin from cordis.yml, initializes 0600 vault, 
     ['working-directory', WorkingDirectory],
     ['shell-env', ShellEnv],
     ['bash-local', BashLocal],
-    ['native-tool-executor', NativeToolExecutor],
+    ['native-tool-registry', NativeToolRegistry],
     ['tool-bash', ToolBash],
     ['tool-fs', ToolFs],
     [plugin.name, plugin],
@@ -66,6 +69,8 @@ test('Cordis Loader loads built plugin from cordis.yml, initializes 0600 vault, 
   const cordisYaml = [
     '- id: session',
     '  name: session',
+    '- id: session-data',
+    '  name: session-data',
     '- id: session-projection',
     '  name: session-projection',
     '- id: system-prompt',
@@ -97,8 +102,8 @@ test('Cordis Loader loads built plugin from cordis.yml, initializes 0600 vault, 
     '  name: bash-local',
     '  config:',
     `    cwd: ${JSON.stringify(workspace)}`,
-    '- id: native-tool-executor',
-    '  name: native-tool-executor',
+    '- id: native-tool-registry',
+    '  name: native-tool-registry',
     '- id: tool-bash',
     '  name: tool-bash',
     '  config:',
@@ -202,6 +207,7 @@ test('Loader keeps session-checkpoint-policy and timeout-policy outer when loade
   const modules = new Map<string, unknown>([
     ['llm', LlmRuntime],
     ['session', SessionStore],
+    ['session-data', SessionData],
     ['session-persistence-jsonl', SessionPersistenceJsonl],
     ['session-projection', SessionProjectionRegistry],
     ['agent', AgentRegistry],
@@ -215,7 +221,7 @@ test('Loader keeps session-checkpoint-policy and timeout-policy outer when loade
     ['working-directory', WorkingDirectory],
     ['shell-env', ShellEnv],
     ['bash-local', BashLocal],
-    ['native-tool-executor', NativeToolExecutor],
+    ['native-tool-registry', NativeToolRegistry],
     ['tool-bash', ToolBash],
     ['tool-fs', ToolFs],
     ['timeout-policy', TimeoutPolicy],
@@ -228,6 +234,8 @@ test('Loader keeps session-checkpoint-policy and timeout-policy outer when loade
     '  name: llm',
     '- id: session',
     '  name: session',
+    '- id: session-data',
+    '  name: session-data',
     '- id: session-persistence-jsonl',
     '  name: session-persistence-jsonl',
     '  config:',
@@ -239,8 +247,6 @@ test('Loader keeps session-checkpoint-policy and timeout-policy outer when loade
     '  name: agent',
     '- id: agent-loop',
     '  name: agent-loop',
-    '  config:',
-    '    agents: []',
     '- id: system-prompt',
     '  name: system-prompt',
     '  config:',
@@ -270,8 +276,8 @@ test('Loader keeps session-checkpoint-policy and timeout-policy outer when loade
     '  name: bash-local',
     '  config:',
     `    cwd: ${JSON.stringify(workspace)}`,
-    '- id: native-tool-executor',
-    '  name: native-tool-executor',
+    '- id: native-tool-registry',
+    '  name: native-tool-registry',
     '- id: tool-bash',
     '  name: tool-bash',
     '  config:',
@@ -329,7 +335,7 @@ test('Loader keeps session-checkpoint-policy and timeout-policy outer when loade
   ctx.llm.registerAdapter(['mock'], adapter);
 
   const agent = await ctx.agentLoop.create(
-    SessionStore.SessionId('order-agent'),
+    SessionId('order-agent'),
     { provider: 'mock', model: 'mock' },
     { cwd: workspace },
   );
