@@ -7,7 +7,7 @@ import Schema from '@deepseek-ai/schemastery';
 import type { StatisticalOptions } from '../contracts.ts';
 
 export const DEFAULT_PRESERVE_HANDLE_TOOLS = [
-  'context_compress',
+  'context_compress', 'invoke_tool',
   'subagent', 'subagent_fork', 'send_message', 'workflow', 'ralph',
   'team_task_create', 'team_task_update', 'todo_write', 'create_goal', 'update_goal',
   'schedule_create', 'schedule_edit', 'exit_plan_mode', 'ask_user_question',

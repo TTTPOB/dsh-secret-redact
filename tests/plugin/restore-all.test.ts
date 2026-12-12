@@ -90,8 +90,10 @@ test('PTC nested credentials restore inside the called tool', async (t) => {
   const rig = await createDshTestRig({ executor: 'ptc', script: [
     toolCallResponse('ptc-nested', 'run_code', {
       description: 'Inspect the payload',
-      code: `const output = await tools.inspect_payload(${JSON.stringify(args)});
-inspect({ output, masked: output.includes(${JSON.stringify(handle)}) });`,
+      code: `try {
+  const output = await tools.inspect_payload(${JSON.stringify(args)});
+  inspect({ output, masked: output.includes(${JSON.stringify(handle)}) });
+} catch (error) { inspect(error.message); }`,
     }),
     textResponse('done'),
   ] });
@@ -107,6 +109,11 @@ inspect({ output, masked: output.includes(${JSON.stringify(handle)}) });`,
   agent.followup(startInput('Inspect the payload through PTC.'));
   await waitForIdle(rig.ctx, agent);
 
+  if (!rig.hasBodyArguments) {
+    assert.equal(received, undefined);
+    assert.match(JSON.stringify(rig.adapter.requests[1]!.messages.filter(m => m.role === 'tool')), /withBodyArguments/);
+    return;
+  }
   assert.ok(received === original, 'the inner tool must get plaintext');
   assert.deepEqual(pipelineArguments, args, 'PTC source must still pass the handle to the inner pipeline');
   assert.equal(rig.adapter.requests.length, 2);
@@ -159,6 +166,89 @@ test('withdrawal during policy cannot run the captured tool with a restored cred
   const results = rig.adapter.requests[1]!.messages.filter(m => m.role === 'tool');
   assert.match(JSON.stringify(results), /unknown tool/);
   assert.ok(!JSON.stringify(results).includes(original));
+});
+
+for (const change of ['withdraw', 'replace']) test('PTC must not dispatch stale credentials after ' + change, async (t) => {
+  const { handle, original, redactor } = makeCredential();
+  const args = { entries: [{ credential: handle }] };
+  const rig = await createDshTestRig({ executor: 'ptc', script: [
+    toolCallResponse('nested-admission', 'run_code', {
+      description: 'Try the changed binding',
+      code: `try { await tools.inspect_payload(${JSON.stringify(args)}); } catch (error) { inspect(error.message); }`,
+    }),
+    textResponse('done'),
+  ] });
+  t.after(() => rig.dispose());
+  let calls = 0;
+  const remove = rig.ctx.tools.register(probe(() => { calls++; }));
+  wireSecretRedactor(rig.ctx, redactor);
+  let changed = false;
+  rig.ctx.on('tools/pre-execute', async (exec, next) => {
+    const decision = await next();
+    if (exec.parent && exec.name === 'inspect_payload') {
+      remove();
+      if (change === 'replace') rig.ctx.tools.register(probe(() => { calls++; }));
+      changed = true;
+    }
+    return decision;
+  });
+  const agent = await rig.createAgent();
+  agent.followup(startInput('Check the changed binding.'));
+  await waitForIdle(rig.ctx, agent);
+  assert.ok(changed);
+  assert.equal(calls, 0);
+  const results = JSON.stringify(rig.adapter.requests[1]!.messages.filter(m => m.role === 'tool'));
+  assert.match(results, rig.hasBodyArguments ? /unknown tool/ : /withBodyArguments/);
+  assert.ok(!results.includes(original));
+});
+
+test('invoke_tool preserves handles through the inner policy and approval, restoring only the leaf body', async (t) => {
+  const { handle, original, redactor } = makeCredential();
+  const args = { entries: [{ credential: handle }] };
+  const rig = await createDshTestRig({ script: [
+    toolCallResponse('invoke', 'invoke_tool', { name: 'inspect_payload', arguments: args }),
+    textResponse('done'),
+  ] });
+  t.after(() => rig.dispose());
+  await rig.ctx.plugin(ApprovalService, { policy: 'ask' });
+  const observed: string[] = [];
+  let received: string | undefined;
+  rig.ctx.tools.register(probe((value, visible) => {
+    received = value;
+    observed.push(JSON.stringify(visible));
+  }));
+  rig.ctx.tools.register(defineTool({
+    name: 'invoke_tool', description: 'Forward a deferred call',
+    parameters: { name: { type: 'string', required: true }, arguments: { type: 'json', required: true } },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute(input, exec) {
+      observed.push(JSON.stringify(input.arguments));
+      const batch = await rig.ctx.tools.execute({ agent: exec.agent, toolStep: exec.toolStep, signal: exec.signal,
+        calls: [{ type: 'tool-call', id: exec.callId, name: input.name, arguments: JSON.stringify(input.arguments) }] });
+      const result = batch.results[0]!.result;
+      if (result.isError) throw new Error(result.error.message);
+      return 'done';
+    },
+  }));
+  wireSecretRedactor(rig.ctx, redactor);
+  rig.ctx.on('tools/pre-execute', async (exec, next) => {
+    const decision = await next();
+    if (exec.name !== 'inspect_payload' || decision.kind !== 'allow') return decision;
+    const reason = JSON.stringify(exec.arguments);
+    observed.push(reason);
+    return { kind: 'ask', reason };
+  });
+  rig.ctx.on('approval/request', async request => {
+    observed.push(request.reason!);
+    return 'allowed-once';
+  });
+  const agent = await rig.createAgent();
+  agent.followup(startInput('Forward the inspection.'));
+  await waitForIdle(rig.ctx, agent);
+  assert.ok(received === original);
+  assert.equal(observed.length, 4);
+  assert.ok(observed.every(text => text === JSON.stringify(args)), 'only handles may cross the invocation boundary');
+  assert.ok(!JSON.stringify(rig.adapter.requests).includes(original));
 });
 
 test('unknown nested handles are refused before approval', async (t) => {
@@ -399,6 +489,11 @@ test('PTC receives masked failure text from a restored short credential', async 
   const agent = await rig.createAgent();
   agent.followup(startInput('Capture the error.'));
   await waitForIdle(rig.ctx, agent);
+  if (!rig.hasBodyArguments) {
+    assert.equal(received, undefined);
+    assert.match(JSON.stringify(rig.adapter.requests[1]!.messages.filter(m => m.role === 'tool')), /withBodyArguments/);
+    return;
+  }
   assert.ok(received === original, 'the failing tool must get the restored credential');
   const toolMessages = rig.adapter.requests[1]!.messages.filter(message => message.role === 'tool');
   assert.match(JSON.stringify(toolMessages), /masked.*true/);

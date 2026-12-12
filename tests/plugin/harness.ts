@@ -129,6 +129,7 @@ export interface DshTestRig {
   spillDir: string;
   vaultDir: string;
   adapter: ScriptedMockAdapter;
+  readonly hasBodyArguments: boolean;
   createAgent(id?: string): Promise<Agent>;
   events(agent: Agent): readonly SessionEvent[];
   dispose(): Promise<void>;
@@ -160,6 +161,11 @@ export async function createDshTestRig(options: DshTestRigOptions = {}): Promise
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(SystemPrompt, { personaPrefix: '', includeHarnessIdentity: false });
   await ctx.plugin(ToolRuntime);
+  let hasBodyArguments = false;
+  ctx.on('tools/execute', (exec, next) => {
+    hasBodyArguments = 'withBodyArguments' in exec;
+    return next();
+  });
   await ctx.plugin(FileSystem, { cwd: workspaceDir });
   if (options.withFsObservation !== false) {
     await ctx.plugin(FsObservationPolicy);
@@ -207,6 +213,7 @@ export async function createDshTestRig(options: DshTestRigOptions = {}): Promise
     spillDir,
     vaultDir,
     adapter,
+    get hasBodyArguments() { return hasBodyArguments; },
     createAgent(id = 'test-agent') {
       return ctx.agentLoop.create(SessionId(id), { provider: 'mock', model: 'mock' }, { cwd: workspaceDir });
     },

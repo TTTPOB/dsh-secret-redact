@@ -88,17 +88,23 @@ export function wireSecretRedactor(ctx: Context, redactor: Redactor, options: Wi
       return abortedResult(true);
     }
 
-    // A root entry withdrawn during approval must fail through the normal dispatcher.
-    // Program bindings are private to the parent registry, not root entries.
-    if (!exec.parent && ctx.tools.get(exec.name, exec.agent) !== tool) return next();
+    if ('withBodyArguments' in exec && typeof exec.withBodyArguments === 'function') {
+      restoredByExecution.set(exec, prep.restoredValues);
+      return exec.withBodyArguments(prep.args, next);
+    }
+    // Stock RC1 exposes live root entries but cannot resolve a private program binding.
+    if (exec.parent) {
+      const message = 'PTC credential restoration requires the withBodyArguments dispatch extension.';
+      return { isError: true, error: { message }, content: [{ type: 'text', text: 'Error: ' + message }] };
+    }
+    if (ctx.tools.get(exec.name, exec.agent) !== tool) return next();
 
-    // exec arriving at tools/execute is the pipeline's ToolRunContext instance;
-    // pass it directly so pipeline WeakMaps and outer wrappers stay intact.
-    const runExec = exec as ToolRunContext;
+    // Stock RC1 passes the original run context to the dispatch waterfall.
+    const runExec: ToolExecution = exec;
     restoredByExecution.set(exec, prep.restoredValues);
 
     try {
-      const value = await tool.execute(prep.args, runExec);
+      const value = await tool.execute(prep.args, runExec as ToolRunContext);
       if (exec.signal.aborted) {
         return abortedResult(false);
       }

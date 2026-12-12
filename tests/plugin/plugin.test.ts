@@ -351,10 +351,14 @@ test('PTC redacts inner value, caught ToolCallError, and outer run_code output w
         } catch (err) {
           caughtMsg = err.message;
         }
-        await tools.bash({
-          description: 'Write restored secret via PTC bash',
-          command: 'printf "%s" "' + parsed.accessToken + '" > ' + ${JSON.stringify(bashOutPath)},
-        });
+        try {
+          await tools.bash({
+            description: 'Write restored secret via PTC bash',
+            command: 'printf "%s" "' + parsed.accessToken + '" > ' + ${JSON.stringify(bashOutPath)},
+          });
+        } catch (error) {
+          inspect(error.message);
+        }
         console.log('LOGGED:', parsed.accessToken, probed.apiKey, shortHit.apiKey, caughtMsg);
         inspect({
           readToken: parsed.accessToken,
@@ -379,7 +383,11 @@ test('PTC redacts inner value, caught ToolCallError, and outer run_code output w
   assert.match(ptcText, /<API_KEY>/);
   assert.doesNotMatch(ptcText, /"shortMasked":\s*"none"/);
   // Verify inner bash restored the handle to the real value on disk
-  assert.equal(readFileSync(bashOutPath, 'utf8'), secretA);
+  if (rig.hasBodyArguments) assert.equal(readFileSync(bashOutPath, 'utf8'), secretA);
+  else {
+    assert.match(ptcText, /withBodyArguments/);
+    assert.throws(() => readFileSync(bashOutPath), { code: 'ENOENT' });
+  }
   // Verify PTC dispatch log events never recorded the raw secret
   const dispatchLogs = rig.events(agent).filter(
     e => e.type === 'tool/ptc-dispatch-start' || e.type === 'tool/ptc-dispatch',
