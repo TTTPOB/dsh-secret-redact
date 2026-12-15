@@ -1216,6 +1216,8 @@ notSecret:
       pattern: "sha512-[A-Za-z0-9+/]{86}={0,2}"
     - id: age-recipient
       pattern: "\\bage1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}\\b"
+    - id: age-pq-recipient
+      pattern: '\bage1pq1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{1024,}\b'
     - id: tailscale-public-key
       pattern: "\\b(?:mkey|nodekey|discokey|tlpub):[0-9a-f]{64}\\b|\\bnlpub:[0-9a-f]{64,128}\\b"
     - id: sops-encrypted-value
