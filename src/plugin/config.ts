@@ -24,6 +24,8 @@ export interface PluginConfig {
   rulesPath?: string;
   /** Path to the imported gitleaks JSON rules (default package rules/gitleaks.generated.json). */
   formatsPath?: string;
+  /** YAML patch applied after loading both base rule files. */
+  rulesPatchPath?: string;
   /** Tool names whose arguments must retain handles even during execution. */
   preserveHandleTools?: string[];
   /** Tool names added to preserveHandleTools without replacing its defaults. */
@@ -37,6 +39,7 @@ export const Config: Schema<PluginConfig> = Schema.object({
   vaultDir: Schema.string().min(1),
   rulesPath: Schema.string().min(1),
   formatsPath: Schema.string().min(1),
+  rulesPatchPath: Schema.string().min(1),
   preserveHandleTools: Schema.array(Schema.string().min(1)).default([...DEFAULT_PRESERVE_HANDLE_TOOLS]),
   extraPreserveHandleTools: Schema.array(Schema.string().min(1)).default([]),
   statistical: Schema.object({

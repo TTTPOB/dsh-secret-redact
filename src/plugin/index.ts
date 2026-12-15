@@ -1,4 +1,6 @@
+import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
+import { loadRulesPatch, validateRuleFiles } from '../engine/patch.ts';
 import {
   createFileVault,
   createRedactor,
@@ -39,15 +41,46 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
     return;
   }
 
-  const rules = loadRuleFile(config.rulesPath ?? defaultRulesPath());
-  const formats = loadFormatRules(config.formatsPath ?? defaultFormatsPath());
   const vault = createFileVault(resolveVaultDir(ctx, config.vaultDir));
-  const redactor = createRedactor({
-    rules,
-    formats,
-    vault,
-    ...(config.statistical !== undefined ? { statistical: config.statistical } : {}),
-  });
+  const sessionValues = new Map<string | undefined, Set<string>>();
+  const { rulesPath, formatsPath, rulesPatchPath } = config;
+  const external = [rulesPath, formatsPath, rulesPatchPath].filter(path => path !== undefined);
+  const compile = () => {
+    // Parser and RegExp errors can contain the rule text. Never forward them to Cordis.
+    try {
+      const rules = loadRuleFile(rulesPath ?? defaultRulesPath());
+      const formats = loadFormatRules(formatsPath ?? defaultFormatsPath());
+      let merged = { rules, formats };
+      if (rulesPatchPath !== undefined) {
+        merged = loadRulesPatch(rulesPatchPath, rules, formats);
+      } else if (external.length) {
+        validateRuleFiles(rules, formats);
+      }
+      return createRedactor({ ...merged, vault, sessionValues, statistical: config.statistical });
+    } catch {
+      throw new Error('Failed to load redaction rules. Check rulesPath, formatsPath and rulesPatchPath.');
+    }
+  };
+  const redactor = compile();
+
+  if (external.length) {
+    ctx.inject(['hmr'], async (owner) => {
+      const hmr: {
+        watchConfig(path: string, refresh: () => Promise<void>): Promise<() => Promise<void>>;
+      } = owner.get('hmr');
+      const refresh = async () => {
+        try {
+          // Keep the object already captured by the hooks; swap only after compilation succeeds.
+          Object.assign(redactor, compile());
+        } catch {
+          owner.logger.warn('Failed to reload redaction rules; keeping the previous rules.');
+        }
+      };
+      for (const path of external) {
+        await owner.effect(() => hmr.watchConfig(resolve(path), refresh));
+      }
+    });
+  }
 
   wireSecretRedactor(ctx, redactor, {
     preserveHandleTools: [...(config.preserveHandleTools ?? []), ...(config.extraPreserveHandleTools ?? [])],

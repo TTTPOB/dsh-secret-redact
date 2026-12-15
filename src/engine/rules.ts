@@ -1,10 +1,7 @@
-import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import type {
   CliFlagRule,
-  FormatRule,
   RuleFile,
 } from '../contracts.ts';
 
@@ -310,40 +307,4 @@ export function compileRules(rules: RuleFile): CompiledRules {
 export function ensureGlobalFlag(flags?: string): string {
   const base = flags ?? '';
   return base.includes('g') ? base : base + 'g';
-}
-
-/** Load and parse `rules/redaction-rules.yaml`. */
-export function loadRuleFile(path: string): RuleFile {
-  const raw = readFileSync(path, 'utf8');
-  const parsed = parseYaml(raw) as RuleFile;
-  if (!parsed || parsed.version !== 1) {
-    throw new Error(`Invalid rule file at ${path}: expected version 1`);
-  }
-  return {
-    version: 1,
-    generic: {
-      keys: parsed.generic?.keys ?? [],
-      envSuffixes: parsed.generic?.envSuffixes ?? [],
-      headers: parsed.generic?.headers ?? [],
-      queryParams: parsed.generic?.queryParams ?? [],
-      cliFlags: parsed.generic?.cliFlags ?? [],
-    },
-    software: parsed.software ?? [],
-    formats: parsed.formats ?? [],
-    notSecret: {
-      keys: parsed.notSecret?.keys ?? [],
-      formats: parsed.notSecret?.formats ?? [],
-    },
-    noSecrets: parsed.noSecrets ?? [],
-  };
-}
-
-/** Load and parse `rules/gitleaks.generated.json`. */
-export function loadFormatRules(path: string): FormatRule[] {
-  const raw = readFileSync(path, 'utf8');
-  const parsed = JSON.parse(raw);
-  if (!Array.isArray(parsed)) {
-    throw new Error(`Invalid format rules at ${path}: expected JSON array`);
-  }
-  return parsed as FormatRule[];
 }

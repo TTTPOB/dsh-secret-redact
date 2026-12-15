@@ -1200,7 +1200,7 @@ export function createRedactor(options: CreateRedactorOptions): Redactor {
     return node;
   }
 
-  const sessionValues = new Map<string | undefined, Set<string>>();
+  const sessionValues = options.sessionValues ?? new Map<string | undefined, Set<string>>();
   const globalConfidence = new Map<string, boolean>();
 
   function isReservedPropagationValue(value: string): boolean {

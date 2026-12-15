@@ -185,6 +185,8 @@ export interface CreateRedactorOptions {
   /** Imported gitleaks rules; the custom formats in `rules.formats` are applied as well. */
   formats: FormatRule[]
   vault: Vault
+  /** Keep per-session propagation across rule reloads within one plugin instance. */
+  sessionValues?: Map<string | undefined, Set<string>>
   statistical?: Partial<StatisticalOptions>
 }
 

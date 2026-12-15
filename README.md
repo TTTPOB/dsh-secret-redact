@@ -29,11 +29,40 @@
 | `vaultDir` | `<DSH home>/plugins/dsh-secret-redact/vault` | 存放 `hmac.key` 和 `vault.jsonl`，文件权限 `0600`。DSH home 依次取 `profileContext.home`、`DSH_HOME`、`~/.dsh`。 |
 | `rulesPath` | 包内 `rules/redaction-rules.yaml` | 字段名、软件配置路径、整文件规则、补充格式和不脱敏的格式。 |
 | `formatsPath` | 包内 `rules/gitleaks.generated.json` | 从 gitleaks 转换来的凭据格式规则。 |
+| `rulesPatchPath` | 不加载补丁 | 增量 YAML 文件。先加载上面两份基线，再合并补丁。 |
 | `statistical.minLength` | `12` | 统计检测的最短候选长度，同时用作单个（或经 `-`/`_` 合并后的）非像词段命中的最低长度门槛。 |
 | `statistical.maxCharsPerToken` | `2.5` | 单个字母数字段在 `cl100k_base` 下平均每个 token 的字符数达到此值时，该段视为像词（wordy）。 |
 | `statistical.maxWordyShare` | `0.1` | 候选中像词字母数字字符占比不超过此值时判为随机串（否则需有相邻 `-`/`_` 合并后的非像词段达到 `minLength`）。 |
 | `preserveHandleTools` | 委派、消息、压缩摘要、任务、目标、计划、定时、提问类工具，以及把参数转交其他模型的 `web_search`、OAR 子代理和 Stagehand 工具（完整名单见 `src/plugin/config.ts`） | 这些工具的参数会成为模型可见文本，执行时保留 handle 不还原。设置后整表替换默认名单。 |
 | `extraPreserveHandleTools` | `[]` | 追加到 `preserveHandleTools` 的工具名，不替换默认名单。新增会转发参数给模型的工具时用这一项。 |
+
+### 增量更新规则
+
+只增删少量规则时，在插件的 `config` 中设置 `rulesPatchPath`，指向独立的 YAML 文件。`rulesPath` 和 `formatsPath` 仍是整份替换，不会自动继承包内未列出的规则。以下补丁新增一个字段，并为已有的 PQ 私钥格式增加一个预筛选关键词。经典和 PQ age 私钥默认都会脱敏，无需配置补丁：
+
+```yaml
+version: 1
+generic:
+  keys:
+    $add: [internal_service_token]
+formats:
+  - id: age-secret-key-pq
+    keywords:
+      $add: [age-secret-key-pq]
+```
+
+每次都从基线重新合并，不会叠加上一次补丁。省略的字段继承基线，标量覆盖，对象逐字段合并。字符串数组直接给列表表示整体替换，也可用 `$add` 和 `$remove` 增删单项。对象数组按以下标识匹配：
+
+| 数组 | 标识 |
+| --- | --- |
+| `formats`、`gitleaks`、`software`、`notSecret.formats` | `id` |
+| `paths`、`sources` | 分别用 `path`、`url` |
+| `cliFlags` | `command` 和可选的 `subcommand` |
+| `noSecrets` | `software` |
+
+已有项只需写标识和变化的字段，新增项需提供完整定义，删除项写标识和 `$delete: true`。用 `$replace` 可整体替换对象或数组。`formats` 只修改补充格式，导入规则用 `gitleaks`。改正则时要同步检查 `keywords` 预筛选和 `secretGroup` 捕获组。
+
+启用 DSH HMR 时，插件通过 `hmr.watchConfig()` 监听显式指定的外部文件。保存后等文件写入稳定，插件重新读取并编译；失败时继续使用上一份可用规则，修正后再次保存即可。要撤销全部增量，保存仅含 `version: 1` 的文件，不要删除文件。没有 HMR 的 Host 在启动时加载。热更新不会清除会话已识别的值，也不会使已有 handle 失效。
 
 ## 检测方式
 
