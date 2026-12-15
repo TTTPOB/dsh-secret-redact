@@ -1008,6 +1008,11 @@ software:
 
 # Custom formats not covered by pinned gitleaks rules.
 formats:
+  # Mask truncated identities too; do not require an exact length or valid checksum.
+  - id: age-secret-key-pq
+    pattern: 'AGE-SECRET-KEY-PQ-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{16,}'
+    keywords: [age-secret-key-pq-1]
+    source: https://github.com/FiloSottile/age/blob/v1.3.1/pq.go
   - id: proxy-share-userinfo
     pattern: '(?<![A-Za-z0-9+.-])(?:vless|vmess|tuic|trojan|hysteria2|hy2|ss)://([^@/\s?#"\x27<>]+)@'
     secretGroup: 1

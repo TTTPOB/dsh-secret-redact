@@ -2,7 +2,27 @@ import assert from 'node:assert/strict';
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
 import type { FormatRule, RuleFile } from '../../src/contracts.ts';
-import { createMemoryVault, createRedactor } from '../../src/engine/index.ts';
+import { createMemoryVault, createRedactor, loadFormatRules, loadRuleFile } from '../../src/engine/index.ts';
+
+it('masks whole age identities without masking recipients or a bare PQ prefix', () => {
+  const redactor = createRedactor({
+    rules: loadRuleFile('rules/redaction-rules.yaml'),
+    formats: loadFormatRules('rules/gitleaks.generated.json'),
+    vault: createMemoryVault(),
+    statistical: { minLength: Number.MAX_SAFE_INTEGER },
+  });
+  const payload = (length: number) => Array.from(randomBytes(length),
+    b => 'QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L'[b % 32]).join('');
+  const prefix = 'AGE-SECRET-KEY-PQ-1';
+  const visible = `age1${payload(58).toLowerCase()} age1pq1${payload(1900).toLowerCase()} ${prefix}`;
+  for (const identity of [`AGE-SECRET-KEY-1${payload(58)}`, ...[32, 58, 109, 160, 256].map(n => prefix + payload(n))]) {
+    const result = redactor.redact(`${visible}\n"${identity}"`);
+    assert.deepEqual(result.hits.map(h => [h.start, h.end]), [[visible.length + 2, visible.length + 2 + identity.length]]);
+    const masked = redactor.redact(identity).text;
+    assert.match(masked, /^\[::redaction__[a-f0-9]{16,}\]$/);
+    assert.ok(result.text === `${visible}\n"${masked}"`);
+  }
+});
 
 function baseRules(): RuleFile {
   return {
