@@ -1,6 +1,6 @@
 {
   "name": "dsh-secret-redact",
-  "version": "0.1.5",
+  "version": "0.1.6-rc.1",
   "description": "Redact credentials from DSH tool output before it reaches the model, with reversible handles",
   "type": "module",
   "main": "dist/index.js",
@@ -8,9 +8,15 @@
   "files": [
     "dist",
     "rules",
+    "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node --test --test-concurrency=1 \"tests/**/*.test.ts\"",
@@ -91,7 +97,9 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
   },
   "engines": {
     "node": ">=24.9"

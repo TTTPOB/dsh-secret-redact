@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { loadRulesPatch, validateRuleFiles } from '../engine/patch.ts';
@@ -19,6 +20,7 @@ import { wireSecretRedactor } from './wire.ts';
 
 export const name = 'dsh-secret-redact';
 export const inject = ['tools'];
+export const version: string = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 export {
   Config,
@@ -85,4 +87,5 @@ export function apply(ctx: Context, config: PluginConfig = {}): void {
   wireSecretRedactor(ctx, redactor, {
     preserveHandleTools: [...(config.preserveHandleTools ?? []), ...(config.extraPreserveHandleTools ?? [])],
   });
+  ctx.logger?.info?.('dsh-secret-redact %s active', version);
 }

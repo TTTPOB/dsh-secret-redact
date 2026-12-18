@@ -1,0 +1,6 @@
+# Mounted after the base bundle so timeout, checkpoint, and spill policies wrap its hooks.
+# Override config (rulesPath, rulesPatchPath, statistical, preserveHandleTools) in profile or home patches.
+- insert:
+    - id: secret-redact
+      name: dsh-secret-redact
+      config: {}

@@ -6,12 +6,12 @@
 
 ## 安装
 
-本版适配 DSH `0.3.0-rc.1` 的工具注册表。在 profile 的 `cordis.patch.yml` 里加入插件，不要改生成的 `cordis.yml`：
+本版适配 DSH `0.3.0-rc.1` 的工具注册表，并提供 `dsh.bundle`（`cordis.patch.yml`）。作为 profile 组合包安装后会自动插入 `id: secret-redact` 行；需要覆盖配置时在 profile 或 home 的 `cordis.patch.yml` 中按 `id` 替换（不要再写 `- insert:`）：
 
 ```yaml
-- insert:
-    - id: secret-redact
-      name: dsh-secret-redact
+- id: secret-redact
+  config:
+    rulesPatchPath: /path/to/rules-patch.yaml
 ```
 
 插件要排在 `base` bundle 以及 `tool-bash`、`tool-fs` 之后。原因有两个：
@@ -127,6 +127,7 @@ formats:
 - 纯数字串会漏掉。`cl100k_base` 会把三位数字合成一个 token，导致纯数字串的统计特征不像随机串。
 - 没登记的软件的专用字段，只能靠通用字段名和统计检测。
 - 有些工具结果不经过 `tools/post-execute`，例如其他插件的 `tools/execute` 包装抛出的异常。这类结果不会被检测。
+- 通过组合包热更新替换插件实例时，磁盘 vault 中的 handle 映射与还原能力保持连续，但仅在内存中的会话态（`sessionValues`、`deferredMessageIds`、`restoredByExecution`）会重置。
 
 ## 开发
 
