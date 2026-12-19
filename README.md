@@ -127,7 +127,7 @@ formats:
 - 纯数字串会漏掉。`cl100k_base` 会把三位数字合成一个 token，导致纯数字串的统计特征不像随机串。
 - 没登记的软件的专用字段，只能靠通用字段名和统计检测。
 - 有些工具结果不经过 `tools/post-execute`，例如其他插件的 `tools/execute` 包装抛出的异常。这类结果不会被检测。
-- 通过组合包热更新替换插件实例时，磁盘 vault 中的 handle 映射与还原能力保持连续，但仅在内存中的会话态（`sessionValues`、`deferredMessageIds`、`restoredByExecution`）会重置。
+- 随 Bundle 交付，冷更新；重启替换插件实例时，磁盘 vault 中的 handle 映射与还原能力保持连续，但仅在内存中的会话态（`sessionValues`、`deferredMessageIds`、`restoredByExecution`）会重置。
 
 ## 开发
 
